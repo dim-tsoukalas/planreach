@@ -310,8 +310,7 @@
         We are onboarding our first 10 engineering teams (50% off for life: <strong>€75/mo</strong>).
         Tell us your stack so we prioritize the exact providers and audit exports you need.
       </p>
-      <!-- Replace action URL with your free Formspree / Tally endpoint before deploying -->
-      <form id="waitlist-form" action="https://formspree.io/f/YOUR_FORM_ID" method="POST">
+      <form id="waitlist-form" action="https://formspree.io/f/xpproggy" method="POST">
         <label for="email">Work Email</label>
         <input id="email" name="email" type="email" required placeholder="alex@company.com" />
 
@@ -345,21 +344,24 @@
     const form = document.getElementById("waitlist-form");
     const msg = document.getElementById("success-msg");
     form.addEventListener("submit", async (e) => {
-      if (form.action.includes("YOUR_FORM_ID")) {
-        e.preventDefault();
-        msg.style.display = "block";
-        msg.textContent = "Preview mode: replace YOUR_FORM_ID in docs/index.html with your free Formspree or Tally endpoint before deploying.";
-        return;
-      }
       e.preventDefault();
-      const resp = await fetch(form.action, {
-        method: "POST",
-        body: new FormData(form),
-        headers: { Accept: "application/json" }
-      });
-      if (resp.ok) {
-        form.reset();
+      try {
+        const resp = await fetch(form.action, {
+          method: "POST",
+          body: new FormData(form),
+          headers: { Accept: "application/json" }
+        });
+        if (resp.ok) {
+          form.reset();
+          msg.style.display = "block";
+          msg.textContent = "Thanks! You're on the Founding Team list. We'll reach out asynchronously when Team Cloud opens.";
+        } else {
+          msg.style.display = "block";
+          msg.textContent = "Something went wrong submitting the form. Please try again or open a GitHub issue.";
+        }
+      } catch (err) {
         msg.style.display = "block";
+        msg.textContent = "Network error submitting the form. Please try again.";
       }
     });
   </script>

@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "planreach"
+version = "0.1.0"
+description = "Offline, deterministic network reachability diffing, shadowed rule detection, and segmentation invariant verification for Terraform plans and AI coding agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "PlanReach Maintainers" }
+]
+keywords = [
+    "terraform",
+    "opentofu",
+    "aws",
+    "security-groups",
+    "nacl",
+    "firewall",
+    "reachability",
+    "verification",
+    "devsecops",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = [
+    "PyYAML>=6.0",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://dim-tsoukalas.github.io/planreach/"
+Repository = "https://github.com/dim-tsoukalas/planreach"
+Issues = "https://github.com/dim-tsoukalas/planreach/issues"
+
+[project.scripts]
+planreach = "planreach.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["planreach*"]

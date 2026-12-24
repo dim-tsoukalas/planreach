@@ -1,0 +1,621 @@
+"""Terraform / OpenTofu AWS VPC Networking plan JSON parser.
+
+Parses `terraform show -json <plan.binary>` into paired `before` and `after`
+`NetworkSnapshot` models, resolving `(known after apply)` references using
+the plan's `configuration` expression graph and supporting multi-plan merging.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from planreach.models.flow import normalize_protocol
+from planreach.models.network import (
+    InternetGateway,
+    NACLRule,
+    NATGateway,
+    NetworkACL,
+    NetworkSnapshot,
+    Route,
+    RouteTable,
+    SecurityGroup,
+    SecurityGroupRule,
+    Subnet,
+    VPC,
+    VPCPeering,
+)
+
+# AWS resource types modeled by PlanReach v0.1
+SUPPORTED_RESOURCE_TYPES: frozenset[str] = frozenset(
+    {
+        "aws_vpc",
+        "aws_subnet",
+        "aws_route_table",
+        "aws_route",
+        "aws_route_table_association",
+        "aws_internet_gateway",
+        "aws_nat_gateway",
+        "aws_vpc_peering_connection",
+        "aws_security_group",
+        "aws_security_group_rule",
+        "aws_vpc_security_group_ingress_rule",
+        "aws_vpc_security_group_egress_rule",
+        "aws_network_acl",
+        "aws_network_acl_rule",
+        "aws_network_acl_association",
+    }
+)
+
+
+@dataclass
+class ParsedPlanPair:
+    before: NetworkSnapshot
+    after: NetworkSnapshot
+    resource_changes: list[dict[str, Any]]
+
+
+def _extract_tag_name(values: dict[str, Any]) -> str | None:
+    tags = values.get("tags") or values.get("tags_all") or {}
+    if isinstance(tags, dict):
+        name = tags.get("Name") or tags.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    name_val = values.get("name")
+    if isinstance(name_val, str) and name_val.strip():
+        return name_val.strip()
+    return None
+
+
+def _collect_module_resources(module_obj: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Recursively flatten resources from root_module and all child_modules."""
+    if not module_obj or not isinstance(module_obj, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for res in module_obj.get("resources") or []:
+        if isinstance(res, dict):
+            out.append(res)
+    for child in module_obj.get("child_modules") or []:
+        out.extend(_collect_module_resources(child))
+    return out
+
+
+def _strip_index(address: str) -> str:
+    """Normalize indexed resource addresses like aws_subnet.priv[0] -> aws_subnet.priv."""
+    if "[" in address:
+        return address.split("[", 1)[0]
+    return address
+
+
+def _extract_config_refs(config_obj: dict[str, Any] | None) -> dict[str, dict[str, str]]:
+    """Extract {resource_address: {field_name: referenced_resource_address}} from plan.configuration.
+
+    Handles both root module and nested module_calls so `(known after apply)` IDs resolve cleanly.
+    """
+    ref_map: dict[str, dict[str, str]] = {}
+
+    def walk_module(mod: dict[str, Any] | None, prefix: str = "") -> None:
+        if not mod or not isinstance(mod, dict):
+            return
+        for res in mod.get("resources") or []:
+            if not isinstance(res, dict):
+                continue
+            addr = res.get("address", "")
+            full_addr = f"{prefix}{addr}" if prefix and not addr.startswith("module.") else addr
+            expressions = res.get("expressions") or {}
+            field_refs: dict[str, str] = {}
+            for field_name, expr in expressions.items():
+                if not isinstance(expr, dict):
+                    continue
+                refs = expr.get("references") or []
+                for ref in refs:
+                    if not isinstance(ref, str):
+                        continue
+                    # Pick resource-level reference (e.g., "aws_security_group.prod_app")
+                    parts = ref.split(".")
+                    if len(parts) >= 2 and parts[0].startswith("aws_"):
+                        target = f"{prefix}{parts[0]}.{parts[1]}" if prefix else f"{parts[0]}.{parts[1]}"
+                        field_refs[field_name] = target
+                        break
+                    if len(parts) >= 4 and parts[0] == "module" and parts[2].startswith("aws_"):
+                        target = ".".join(parts[:4])
+                        field_refs[field_name] = target
+                        break
+            if field_refs:
+                ref_map[full_addr] = field_refs
+
+        for call_name, call_obj in (mod.get("module_calls") or {}).items():
+            if isinstance(call_obj, dict) and isinstance(call_obj.get("module"), dict):
+                walk_module(call_obj["module"], prefix=f"{prefix}module.{call_name}.")
+
+    if config_obj and isinstance(config_obj, dict):
+        walk_module(config_obj.get("root_module"))
+    return ref_map
+
+
+def _resolve_field_ref(
+    values: dict[str, Any],
+    field_name: str,
+    res_address: str,
+    config_refs: dict[str, dict[str, str]],
+) -> str | None:
+    """Resolve a reference field from planned value or fallback to configuration expression reference."""
+    val = values.get(field_name)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    exact_refs = config_refs.get(res_address) or config_refs.get(_strip_index(res_address)) or {}
+    return exact_refs.get(field_name)
+
+
+def _int_or_none(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_snapshot_from_resources(
+    resources: list[dict[str, Any]],
+    config_refs: dict[str, dict[str, str]],
+    snapshot: NetworkSnapshot,
+) -> None:
+    """Populate `snapshot` in two passes: (1) primary entities, (2) standalone rules & associations."""
+    deferred: list[dict[str, Any]] = []
+
+    # Pass 1: Primary entities (VPCs, Subnets, SGs, NACLs, Route Tables, Gateways, Peerings)
+    for res in resources:
+        rtype = res.get("type", "")
+        if rtype not in SUPPORTED_RESOURCE_TYPES:
+            continue
+        addr = res.get("address", "")
+        values = res.get("values") or {}
+        if not isinstance(values, dict):
+            continue
+
+        if rtype == "aws_vpc":
+            vpc_id = values.get("id")
+            vpc = VPC(
+                address=addr,
+                vpc_id=vpc_id,
+                cidr_block=values.get("cidr_block"),
+                ipv6_cidr_block=values.get("ipv6_cidr_block"),
+                name=_extract_tag_name(values),
+            )
+            snapshot.vpcs[addr] = vpc
+            if vpc_id:
+                snapshot.id_to_address[vpc_id] = addr
+
+        elif rtype == "aws_subnet":
+            subnet_id = values.get("id")
+            subnet = Subnet(
+                address=addr,
+                subnet_id=subnet_id,
+                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+                cidr_block=values.get("cidr_block"),
+                ipv6_cidr_block=values.get("ipv6_cidr_block"),
+                name=_extract_tag_name(values),
+                map_public_ip_on_launch=bool(values.get("map_public_ip_on_launch", False)),
+            )
+            snapshot.subnets[addr] = subnet
+            if subnet_id:
+                snapshot.id_to_address[subnet_id] = addr
+
+        elif rtype == "aws_internet_gateway":
+            igw_id = values.get("id")
+            igw = InternetGateway(
+                address=addr,
+                igw_id=igw_id,
+                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+            )
+            snapshot.internet_gateways[addr] = igw
+            if igw_id:
+                snapshot.id_to_address[igw_id] = addr
+
+        elif rtype == "aws_nat_gateway":
+            nat_id = values.get("id")
+            nat = NATGateway(
+                address=addr,
+                nat_id=nat_id,
+                subnet_ref=_resolve_field_ref(values, "subnet_id", addr, config_refs),
+            )
+            snapshot.nat_gateways[addr] = nat
+            if nat_id:
+                snapshot.id_to_address[nat_id] = addr
+
+        elif rtype == "aws_vpc_peering_connection":
+            pcx_id = values.get("id")
+            pcx = VPCPeering(
+                address=addr,
+                peering_id=pcx_id,
+                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+                peer_vpc_ref=_resolve_field_ref(values, "peer_vpc_id", addr, config_refs),
+            )
+            snapshot.vpc_peerings[addr] = pcx
+            if pcx_id:
+                snapshot.id_to_address[pcx_id] = addr
+
+        elif rtype == "aws_route_table":
+            rt_id = values.get("id")
+            routes: list[Route] = []
+            for r in values.get("route") or []:
+                if not isinstance(r, dict):
+                    continue
+                dest = r.get("cidr_block") or r.get("ipv6_cidr_block")
+                if not dest:
+                    continue
+                if r.get("gateway_id"):
+                    ttype, tref = "igw", str(r["gateway_id"])
+                elif r.get("nat_gateway_id"):
+                    ttype, tref = "nat", str(r["nat_gateway_id"])
+                elif r.get("vpc_peering_connection_id"):
+                    ttype, tref = "peering", str(r["vpc_peering_connection_id"])
+                else:
+                    ttype, tref = "other", "unknown"
+                routes.append(
+                    Route(
+                        destination_cidr=str(dest),
+                        target_type=ttype,
+                        target_ref=tref,
+                        source_address=addr,
+                    )
+                )
+            rt = RouteTable(
+                address=addr,
+                route_table_id=rt_id,
+                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+                routes=routes,
+            )
+            snapshot.route_tables[addr] = rt
+            if rt_id:
+                snapshot.id_to_address[rt_id] = addr
+
+        elif rtype == "aws_security_group":
+            sg_id = values.get("id")
+            sg = SecurityGroup(
+                address=addr,
+                sg_id=sg_id,
+                name=_extract_tag_name(values),
+                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+            )
+            for direction in ("ingress", "egress"):
+                inline_rules = values.get(direction) or []
+                if isinstance(inline_rules, list) and len(inline_rules) > 0:
+                    if direction == "ingress":
+                        sg.has_inline_ingress = True
+                    else:
+                        sg.has_inline_egress = True
+                    for rule in inline_rules:
+                        if not isinstance(rule, dict):
+                            continue
+                        cidrs = [str(c) for c in (rule.get("cidr_blocks") or []) if c]
+                        ipv6_cidrs = [str(c) for c in (rule.get("ipv6_cidr_blocks") or []) if c]
+                        sg_refs = [str(s) for s in (rule.get("security_groups") or []) if s]
+                        self_ref = bool(rule.get("self", False))
+                        proto = normalize_protocol(rule.get("protocol"))
+                        fp = _int_or_none(rule.get("from_port"))
+                        tp = _int_or_none(rule.get("to_port"))
+                        desc = str(rule.get("description") or "")
+
+                        if cidrs or ipv6_cidrs or (not sg_refs and not self_ref):
+                            sg.rules.append(
+                                SecurityGroupRule(
+                                    direction=direction,
+                                    protocol=proto,
+                                    from_port=fp,
+                                    to_port=tp,
+                                    cidr_blocks=cidrs,
+                                    ipv6_cidr_blocks=ipv6_cidrs,
+                                    self_ref=self_ref and not sg_refs,
+                                    description=desc,
+                                    source_address=addr,
+                                    is_inline=True,
+                                )
+                            )
+                        for ref_sg in sg_refs:
+                            sg.rules.append(
+                                SecurityGroupRule(
+                                    direction=direction,
+                                    protocol=proto,
+                                    from_port=fp,
+                                    to_port=tp,
+                                    referenced_sg_ref=ref_sg,
+                                    description=desc,
+                                    source_address=addr,
+                                    is_inline=True,
+                                )
+                            )
+                        if self_ref and sg_refs:
+                            sg.rules.append(
+                                SecurityGroupRule(
+                                    direction=direction,
+                                    protocol=proto,
+                                    from_port=fp,
+                                    to_port=tp,
+                                    self_ref=True,
+                                    description=desc,
+                                    source_address=addr,
+                                    is_inline=True,
+                                )
+                            )
+            snapshot.security_groups[addr] = sg
+            if sg_id:
+                snapshot.id_to_address[sg_id] = addr
+
+        elif rtype == "aws_network_acl":
+            nacl_id = values.get("id")
+            nacl = NetworkACL(
+                address=addr,
+                nacl_id=nacl_id,
+                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+                name=_extract_tag_name(values),
+                subnet_refs=[str(s) for s in (values.get("subnet_ids") or []) if s],
+            )
+            for direction in ("ingress", "egress"):
+                for rule in values.get(direction) or []:
+                    if not isinstance(rule, dict):
+                        continue
+                    rnum = _int_or_none(rule.get("rule_no"))
+                    if rnum is None:
+                        continue
+                    nacl.rules.append(
+                        NACLRule(
+                            rule_number=rnum,
+                            direction=direction,
+                            action=str(rule.get("action") or "allow").lower(),
+                            protocol=normalize_protocol(rule.get("protocol")),
+                            from_port=_int_or_none(rule.get("from_port")),
+                            to_port=_int_or_none(rule.get("to_port")),
+                            cidr_block=rule.get("cidr_block"),
+                            ipv6_cidr_block=rule.get("ipv6_cidr_block"),
+                            source_address=addr,
+                            is_inline=True,
+                        )
+                    )
+            snapshot.nacls[addr] = nacl
+            if nacl_id:
+                snapshot.id_to_address[nacl_id] = addr
+
+        else:
+            deferred.append(res)
+
+    # Pass 2: Standalone rules and associations
+    for res in deferred:
+        rtype = res.get("type", "")
+        addr = res.get("address", "")
+        values = res.get("values") or {}
+        if not isinstance(values, dict):
+            continue
+
+        if rtype in (
+            "aws_security_group_rule",
+            "aws_vpc_security_group_ingress_rule",
+            "aws_vpc_security_group_egress_rule",
+        ):
+            raw_sg_ref = _resolve_field_ref(values, "security_group_id", addr, config_refs)
+            resolved_sg = snapshot.resolve_ref(raw_sg_ref)
+
+            if rtype == "aws_security_group_rule":
+                direction = str(values.get("type") or "ingress").lower()
+                proto = normalize_protocol(values.get("protocol"))
+                cidrs = [str(c) for c in (values.get("cidr_blocks") or []) if c]
+                ipv6_cidrs = [str(c) for c in (values.get("ipv6_cidr_blocks") or []) if c]
+                ref_sg = _resolve_field_ref(values, "source_security_group_id", addr, config_refs)
+                self_ref = bool(values.get("self", False))
+            else:
+                direction = "ingress" if rtype.endswith("ingress_rule") else "egress"
+                proto = normalize_protocol(values.get("ip_protocol"))
+                cidrs = [str(values["cidr_ipv4"])] if values.get("cidr_ipv4") else []
+                ipv6_cidrs = [str(values["cidr_ipv6"])] if values.get("cidr_ipv6") else []
+                ref_sg = _resolve_field_ref(
+                    values, "referenced_security_group_id", addr, config_refs
+                )
+                self_ref = False
+
+            rule_obj = SecurityGroupRule(
+                direction=direction,
+                protocol=proto,
+                from_port=_int_or_none(values.get("from_port")),
+                to_port=_int_or_none(values.get("to_port")),
+                cidr_blocks=cidrs,
+                ipv6_cidr_blocks=ipv6_cidrs,
+                referenced_sg_ref=snapshot.resolve_ref(ref_sg) if ref_sg else None,
+                self_ref=self_ref,
+                description=str(values.get("description") or ""),
+                source_address=addr,
+                is_inline=False,
+            )
+
+            # Track external target or referenced SG IDs explicitly (never silently drop!)
+            if resolved_sg and resolved_sg in snapshot.security_groups:
+                target_sg = snapshot.security_groups[resolved_sg]
+                target_sg.rules.append(rule_obj)
+                if direction == "ingress":
+                    target_sg.has_standalone_ingress = True
+                else:
+                    target_sg.has_standalone_egress = True
+            elif raw_sg_ref:
+                snapshot.external_sg_refs.add(raw_sg_ref)
+                # Synthesize external placeholder SG so connectivity diffs still inspect its rules
+                ext_addr = f"external:{raw_sg_ref}"
+                if ext_addr not in snapshot.security_groups:
+                    snapshot.security_groups[ext_addr] = SecurityGroup(
+                        address=ext_addr, sg_id=raw_sg_ref, name=raw_sg_ref
+                    )
+                    snapshot.id_to_address[raw_sg_ref] = ext_addr
+                snapshot.security_groups[ext_addr].rules.append(rule_obj)
+
+            if rule_obj.referenced_sg_ref and rule_obj.referenced_sg_ref not in snapshot.security_groups:
+                snapshot.external_sg_refs.add(rule_obj.referenced_sg_ref)
+
+        elif rtype == "aws_network_acl_rule":
+            raw_nacl_ref = _resolve_field_ref(values, "network_acl_id", addr, config_refs)
+            resolved_nacl = snapshot.resolve_ref(raw_nacl_ref)
+            rnum = _int_or_none(values.get("rule_number"))
+            if rnum is None:
+                continue
+            direction = "egress" if bool(values.get("egress", False)) else "ingress"
+            nacl_rule = NACLRule(
+                rule_number=rnum,
+                direction=direction,
+                action=str(values.get("rule_action") or "allow").lower(),
+                protocol=normalize_protocol(values.get("protocol")),
+                from_port=_int_or_none(values.get("from_port")),
+                to_port=_int_or_none(values.get("to_port")),
+                cidr_block=values.get("cidr_block"),
+                ipv6_cidr_block=values.get("ipv6_cidr_block"),
+                source_address=addr,
+                is_inline=False,
+            )
+            if resolved_nacl and resolved_nacl in snapshot.nacls:
+                snapshot.nacls[resolved_nacl].rules.append(nacl_rule)
+            elif raw_nacl_ref:
+                ext_addr = f"external:{raw_nacl_ref}"
+                if ext_addr not in snapshot.nacls:
+                    snapshot.nacls[ext_addr] = NetworkACL(
+                        address=ext_addr, nacl_id=raw_nacl_ref, name=raw_nacl_ref
+                    )
+                    snapshot.id_to_address[raw_nacl_ref] = ext_addr
+                snapshot.nacls[ext_addr].rules.append(nacl_rule)
+
+        elif rtype == "aws_network_acl_association":
+            raw_nacl = _resolve_field_ref(values, "network_acl_id", addr, config_refs)
+            raw_sub = _resolve_field_ref(values, "subnet_id", addr, config_refs)
+            resolved_nacl = snapshot.resolve_ref(raw_nacl)
+            resolved_sub = snapshot.resolve_ref(raw_sub)
+            if resolved_nacl and resolved_nacl in snapshot.nacls and resolved_sub:
+                if resolved_sub not in snapshot.nacls[resolved_nacl].subnet_refs:
+                    snapshot.nacls[resolved_nacl].subnet_refs.append(resolved_sub)
+
+        elif rtype == "aws_route":
+            raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
+            resolved_rt = snapshot.resolve_ref(raw_rt)
+            dest = values.get("destination_cidr_block") or values.get("destination_ipv6_cidr_block")
+            if resolved_rt and resolved_rt in snapshot.route_tables and dest:
+                igw = _resolve_field_ref(values, "gateway_id", addr, config_refs)
+                nat = _resolve_field_ref(values, "nat_gateway_id", addr, config_refs)
+                pcx = _resolve_field_ref(values, "vpc_peering_connection_id", addr, config_refs)
+                if igw:
+                    ttype, tref = "igw", igw
+                elif nat:
+                    ttype, tref = "nat", nat
+                elif pcx:
+                    ttype, tref = "peering", pcx
+                else:
+                    ttype, tref = "other", "unknown"
+                snapshot.route_tables[resolved_rt].routes.append(
+                    Route(
+                        destination_cidr=str(dest),
+                        target_type=ttype,
+                        target_ref=tref,
+                        source_address=addr,
+                    )
+                )
+
+        elif rtype == "aws_route_table_association":
+            raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
+            raw_sub = _resolve_field_ref(values, "subnet_id", addr, config_refs)
+            resolved_rt = snapshot.resolve_ref(raw_rt)
+            resolved_sub = snapshot.resolve_ref(raw_sub)
+            if resolved_rt and resolved_rt in snapshot.route_tables and resolved_sub:
+                if resolved_sub not in snapshot.route_tables[resolved_rt].associated_subnets:
+                    snapshot.route_tables[resolved_rt].associated_subnets.append(resolved_sub)
+
+    # Normalize SG references inside rules after all IDs are registered
+    for sg in snapshot.security_groups.values():
+        for rule in sg.rules:
+            if rule.referenced_sg_ref:
+                resolved = snapshot.resolve_ref(rule.referenced_sg_ref)
+                if resolved:
+                    rule.referenced_sg_ref = resolved
+                    if resolved not in snapshot.security_groups and not resolved.startswith("external:"):
+                        snapshot.external_sg_refs.add(resolved)
+
+
+def _resources_from_resource_changes(
+    resource_changes: list[dict[str, Any]],
+    side: str,  # "before" or "after"
+) -> list[dict[str, Any]]:
+    """Fallback builder when a plan JSON contains `resource_changes` without `prior_state`/`planned_values`."""
+    out: list[dict[str, Any]] = []
+    for rc in resource_changes:
+        if not isinstance(rc, dict):
+            continue
+        change = rc.get("change") or {}
+        vals = change.get(side)
+        if isinstance(vals, dict):
+            out.append(
+                {
+                    "address": rc.get("address", ""),
+                    "type": rc.get("type", ""),
+                    "values": vals,
+                }
+            )
+    return out
+
+
+def parse_plan_dicts(plans: list[dict[str, Any]]) -> ParsedPlanPair:
+    """Parse one or more Terraform plan JSON dicts into merged Before/After NetworkSnapshots."""
+    before_snap = NetworkSnapshot()
+    after_snap = NetworkSnapshot()
+    all_changes: list[dict[str, Any]] = []
+
+    before_resources_all: list[tuple[list[dict[str, Any]], dict[str, dict[str, str]]]] = []
+    after_resources_all: list[tuple[list[dict[str, Any]], dict[str, dict[str, str]]]] = []
+
+    for plan in plans:
+        config_refs = _extract_config_refs(plan.get("configuration"))
+        rchanges = plan.get("resource_changes") or []
+        all_changes.extend(rchanges)
+
+        prior_root = (plan.get("prior_state") or {}).get("values", {}).get("root_module")
+        planned_root = (plan.get("planned_values") or {}).get("root_module")
+
+        before_res = _collect_module_resources(prior_root)
+        if not before_res and rchanges:
+            before_res = _resources_from_resource_changes(rchanges, "before")
+
+        after_res = _collect_module_resources(planned_root)
+        if not after_res and rchanges:
+            after_res = _resources_from_resource_changes(rchanges, "after")
+
+        before_resources_all.append((before_res, config_refs))
+        after_resources_all.append((after_res, config_refs))
+
+    # Merge across multiple plans cleanly (combine resources + config_refs so cross-plan IDs resolve)
+    merged_before_res: list[dict[str, Any]] = []
+    merged_after_res: list[dict[str, Any]] = []
+    merged_refs: dict[str, dict[str, str]] = {}
+    for res_list, refs in before_resources_all:
+        merged_before_res.extend(res_list)
+        merged_refs.update(refs)
+    for res_list, refs in after_resources_all:
+        merged_after_res.extend(res_list)
+        merged_refs.update(refs)
+
+    _build_snapshot_from_resources(merged_before_res, merged_refs, before_snap)
+    _build_snapshot_from_resources(merged_after_res, merged_refs, after_snap)
+
+    return ParsedPlanPair(
+        before=before_snap,
+        after=after_snap,
+        resource_changes=all_changes,
+    )
+
+
+def load_terraform_plans(plan_paths: list[str | Path]) -> ParsedPlanPair:
+    """Load and parse one or more `terraform show -json` files from disk."""
+    dicts: list[dict[str, Any]] = []
+    for p in plan_paths:
+        path = Path(p)
+        if not path.exists():
+            raise FileNotFoundError(f"Terraform plan JSON file not found: {path}")
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object in Terraform plan file: {path}")
+        dicts.append(data)
+    return parse_plan_dicts(dicts)

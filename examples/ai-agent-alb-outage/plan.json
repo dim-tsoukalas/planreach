@@ -1,0 +1,352 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.10.5",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_vpc.prod",
+            "type": "aws_vpc",
+            "values": {
+              "id": "vpc-0a1b2c3d4e5f00001",
+              "cidr_block": "10.0.0.0/16",
+              "tags": { "Name": "prod-vpc" }
+            }
+          },
+          {
+            "address": "aws_security_group.prod_alb",
+            "type": "aws_security_group",
+            "values": {
+              "id": "sg-0001alb",
+              "name": "prod-alb",
+              "vpc_id": "vpc-0a1b2c3d4e5f00001",
+              "ingress": [],
+              "egress": []
+            }
+          },
+          {
+            "address": "aws_security_group.prod_app",
+            "type": "aws_security_group",
+            "values": {
+              "id": "sg-0002app",
+              "name": "prod-app",
+              "vpc_id": "vpc-0a1b2c3d4e5f00001",
+              "ingress": [],
+              "egress": []
+            }
+          },
+          {
+            "address": "aws_security_group.prod_db",
+            "type": "aws_security_group",
+            "values": {
+              "id": "sg-0003db",
+              "name": "prod-db",
+              "vpc_id": "vpc-0a1b2c3d4e5f00001",
+              "ingress": [],
+              "egress": []
+            }
+          },
+          {
+            "address": "aws_vpc_security_group_ingress_rule.alb_https",
+            "type": "aws_vpc_security_group_ingress_rule",
+            "values": {
+              "security_group_id": "sg-0001alb",
+              "ip_protocol": "tcp",
+              "from_port": 443,
+              "to_port": 443,
+              "cidr_ipv4": "0.0.0.0/0",
+              "description": "Public HTTPS to ALB"
+            }
+          },
+          {
+            "address": "aws_vpc_security_group_egress_rule.alb_to_app",
+            "type": "aws_vpc_security_group_egress_rule",
+            "values": {
+              "security_group_id": "sg-0001alb",
+              "ip_protocol": "tcp",
+              "from_port": 8080,
+              "to_port": 8080,
+              "referenced_security_group_id": "sg-0002app",
+              "description": "ALB forwards to app tier"
+            }
+          },
+          {
+            "address": "aws_vpc_security_group_ingress_rule.app_from_alb",
+            "type": "aws_vpc_security_group_ingress_rule",
+            "values": {
+              "security_group_id": "sg-0002app",
+              "ip_protocol": "tcp",
+              "from_port": 8080,
+              "to_port": 8080,
+              "referenced_security_group_id": "sg-0001alb",
+              "description": "App accepts traffic from ALB"
+            }
+          },
+          {
+            "address": "aws_vpc_security_group_egress_rule.app_to_db",
+            "type": "aws_vpc_security_group_egress_rule",
+            "values": {
+              "security_group_id": "sg-0002app",
+              "ip_protocol": "tcp",
+              "from_port": 5432,
+              "to_port": 5432,
+              "referenced_security_group_id": "sg-0003db",
+              "description": "App queries Postgres DB"
+            }
+          },
+          {
+            "address": "aws_vpc_security_group_ingress_rule.db_from_app",
+            "type": "aws_vpc_security_group_ingress_rule",
+            "values": {
+              "security_group_id": "sg-0003db",
+              "ip_protocol": "tcp",
+              "from_port": 5432,
+              "to_port": 5432,
+              "referenced_security_group_id": "sg-0002app",
+              "description": "Postgres allows app SG only"
+            }
+          },
+          {
+            "address": "aws_network_acl.public",
+            "type": "aws_network_acl",
+            "values": {
+              "id": "acl-0001pub",
+              "vpc_id": "vpc-0a1b2c3d4e5f00001",
+              "tags": { "Name": "prod-public-nacl" },
+              "ingress": [
+                {
+                  "rule_no": 100,
+                  "protocol": "tcp",
+                  "action": "allow",
+                  "cidr_block": "0.0.0.0/0",
+                  "from_port": 443,
+                  "to_port": 443
+                }
+              ],
+              "egress": [
+                {
+                  "rule_no": 100,
+                  "protocol": "tcp",
+                  "action": "allow",
+                  "cidr_block": "0.0.0.0/0",
+                  "from_port": 1024,
+                  "to_port": 65535
+                }
+              ]
+            }
+          },
+          {
+            "address": "aws_network_acl.private",
+            "type": "aws_network_acl",
+            "values": {
+              "id": "acl-0002priv",
+              "vpc_id": "vpc-0a1b2c3d4e5f00001",
+              "tags": { "Name": "prod-private-nacl" },
+              "ingress": [
+                {
+                  "rule_no": 100,
+                  "protocol": "-1",
+                  "action": "allow",
+                  "cidr_block": "10.0.0.0/16",
+                  "from_port": 0,
+                  "to_port": 0
+                }
+              ],
+              "egress": [
+                {
+                  "rule_no": 100,
+                  "protocol": "-1",
+                  "action": "allow",
+                  "cidr_block": "10.0.0.0/16",
+                  "from_port": 0,
+                  "to_port": 0
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_vpc.prod",
+          "type": "aws_vpc",
+          "values": {
+            "id": "vpc-0a1b2c3d4e5f00001",
+            "cidr_block": "10.0.0.0/16",
+            "tags": { "Name": "prod-vpc" }
+          }
+        },
+        {
+          "address": "aws_security_group.prod_alb",
+          "type": "aws_security_group",
+          "values": {
+            "id": "sg-0001alb",
+            "name": "prod-alb",
+            "vpc_id": "vpc-0a1b2c3d4e5f00001",
+            "ingress": [],
+            "egress": []
+          }
+        },
+        {
+          "address": "aws_security_group.prod_app",
+          "type": "aws_security_group",
+          "values": {
+            "id": "sg-0002app",
+            "name": "prod-app",
+            "vpc_id": "vpc-0a1b2c3d4e5f00001",
+            "ingress": [],
+            "egress": []
+          }
+        },
+        {
+          "address": "aws_security_group.prod_db",
+          "type": "aws_security_group",
+          "values": {
+            "id": "sg-0003db",
+            "name": "prod-db",
+            "vpc_id": "vpc-0a1b2c3d4e5f00001",
+            "ingress": [],
+            "egress": []
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.alb_https",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "values": {
+            "security_group_id": "sg-0001alb",
+            "ip_protocol": "tcp",
+            "from_port": 443,
+            "to_port": 443,
+            "cidr_ipv4": "0.0.0.0/0",
+            "description": "Public HTTPS to ALB"
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_egress_rule.alb_to_app",
+          "type": "aws_vpc_security_group_egress_rule",
+          "values": {
+            "security_group_id": "sg-0001alb",
+            "ip_protocol": "tcp",
+            "from_port": 8080,
+            "to_port": 8080,
+            "referenced_security_group_id": "sg-0002app",
+            "description": "ALB forwards to app tier"
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.app_public_debug",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "values": {
+            "security_group_id": "sg-0002app",
+            "ip_protocol": "tcp",
+            "from_port": 8443,
+            "to_port": 8443,
+            "cidr_ipv4": "0.0.0.0/0",
+            "description": "AI agent migrated app ingress to 8443 with 0.0.0.0/0 instead of ALB SG 8080"
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_egress_rule.app_to_db",
+          "type": "aws_vpc_security_group_egress_rule",
+          "values": {
+            "security_group_id": "sg-0002app",
+            "ip_protocol": "tcp",
+            "from_port": 5432,
+            "to_port": 5432,
+            "referenced_security_group_id": "sg-0003db",
+            "description": "App queries Postgres DB"
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.db_from_app",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "values": {
+            "security_group_id": "sg-0003db",
+            "ip_protocol": "tcp",
+            "from_port": 5432,
+            "to_port": 5432,
+            "referenced_security_group_id": "sg-0002app",
+            "description": "Postgres allows app SG only"
+          }
+        },
+        {
+          "address": "aws_network_acl.public",
+          "type": "aws_network_acl",
+          "values": {
+            "id": "acl-0001pub",
+            "vpc_id": "vpc-0a1b2c3d4e5f00001",
+            "tags": { "Name": "prod-public-nacl" },
+            "ingress": [
+              {
+                "rule_no": 100,
+                "protocol": "tcp",
+                "action": "allow",
+                "cidr_block": "0.0.0.0/0",
+                "from_port": 443,
+                "to_port": 443
+              }
+            ],
+            "egress": [
+              {
+                "rule_no": 100,
+                "protocol": "tcp",
+                "action": "allow",
+                "cidr_block": "0.0.0.0/0",
+                "from_port": 443,
+                "to_port": 443
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_network_acl.private",
+          "type": "aws_network_acl",
+          "values": {
+            "id": "acl-0002priv",
+            "vpc_id": "vpc-0a1b2c3d4e5f00001",
+            "tags": { "Name": "prod-private-nacl" },
+            "ingress": [
+              {
+                "rule_no": 100,
+                "protocol": "-1",
+                "action": "allow",
+                "cidr_block": "10.0.0.0/16",
+                "from_port": 0,
+                "to_port": 0
+              }
+            ],
+            "egress": [
+              {
+                "rule_no": 100,
+                "protocol": "-1",
+                "action": "allow",
+                "cidr_block": "10.0.0.0/16",
+                "from_port": 0,
+                "to_port": 0
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_network_acl_rule.block_dev_subnet_db",
+          "type": "aws_network_acl_rule",
+          "values": {
+            "network_acl_id": "acl-0002priv",
+            "rule_number": 200,
+            "egress": false,
+            "protocol": "6",
+            "rule_action": "deny",
+            "cidr_block": "10.0.2.0/24",
+            "from_port": 5432,
+            "to_port": 5432
+          }
+        }
+      ]
+    }
+  }
+}

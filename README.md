@@ -4,11 +4,11 @@
 
 PlanReach is an **offline, deterministic** verification engine for **Terraform & OpenTofu** plans (`terraform show -json`). In under **0.5 seconds**—with **zero AWS credentials** and **zero LLM hallucinations**—it mathematically computes:
 
-1. **Effective Connectivity Diff (Before → After):** Newly opened paths and silently broken paths across AWS Security Groups, NACLs, Subnets, and Route Tables.
+1. **Effective Connectivity Diff (Before → After):** Newly opened paths and silently broken paths at both the **Security Group layer** (dual-stack IPv4/IPv6, split equivalent CIDRs like `0.0.0.0/1 + 128.0.0.0/1`, SG-to-SG) and the **Subnet/Route Table/NACL layer** (`subnet:<name>` with longest-prefix IGW/NAT/peering routing + associated NACL forward/return rules).
 2. **Ordered NACL Rule Conflicts:** Exact detection of **100% shadowed**, **partially shadowed**, **redundant**, and **duplicate-number** rules using packet-space interval algebra.
 3. **Stateless NACL Return-Traffic Traps:** Catches inbound/outbound TCP/UDP allows missing required ephemeral return ports (`1024-65535`) before they drop live traffic.
 4. **Terraform SG Footguns:** Flags mixing inline SG blocks with standalone rule resources (silent rule-wipe hazard) and surfaces unresolved external SG IDs explicitly instead of skipping them.
-5. **Declarative Segmentation Invariants (`planreach.yaml`):** Assert `unreachable(internet, prod-db:5432)` or `reachable(prod-alb, prod-app:8080)` right in CI/CD—or let **Claude Code / Cursor** self-verify edits via the built-in **MCP server**.
+5. **Fail-Closed Segmentation Invariants (`planreach.yaml`):** Assert `unreachable(internet, prod-db:5432)`, `reachable(prod-alb, prod-app:8080)`, or `unreachable(internet, subnet:private_a)` with 3-state semantics (`REACHABLE` / `UNREACHABLE` / `UNKNOWN`, where typos or missing/ambiguous resources always fail closed)—or let **Claude Code / Cursor** self-verify edits via the built-in **MCP server**.
 
 ---
 
@@ -85,7 +85,7 @@ jobs:
           terraform plan -out=tfplan.binary
           terraform show -json tfplan.binary > plan.json
       - name: Run PlanReach
-        uses: dim-tsoukalas/planreach@v0.1.0
+        uses: dim-tsoukalas/planreach@v0.1.1
         with:
           plan-paths: "plan.json"
           invariants: "planreach.yaml"
@@ -144,6 +144,22 @@ invariants:
     assert: no_stateless_traps
     severity: high
 ```
+
+---
+
+## Modeling Scope & Current Boundaries (v0.1.1)
+
+PlanReach is intentionally explicit about what is mathematically verified today versus what is out of scope:
+
+| Capability | Status (v0.1.1) | Details |
+| :--- | :---: | :--- |
+| **Security Group ingress/egress** | Modeled | Exact IPv4 + IPv6 interval algebra; catches `::/0`, split equivalent CIDRs (`0.0.0.0/1 + 128.0.0.0/1`), partial public CIDRs, SG-to-SG, and `(known after apply)` expression links. |
+| **Subnet Route Tables + Associated NACLs** | Modeled | Longest-prefix matching (`igw`, `nat`, local VPC, VPC peering) + subnet-associated NACL forward & stateless ephemeral return (`1024-65535`) enforcement for `subnet:<name>` queries and diffs. |
+| **Ordered NACL conflicts & stateless traps** | Modeled | Full/partial shadowing, redundant rules, duplicate rule numbers, and missing ephemeral return ports. |
+| **Multi-state plan merging** | Modeled | Order-independent per-plan address namespacing with cross-state AWS ID resolution; ambiguous bare selectors fail closed (`UNKNOWN`). |
+| **Fail-closed invariants** | Modeled | 3-state reachability (`REACHABLE`, `UNREACHABLE`, `UNKNOWN`); missing or misspelled resources never silently pass isolation checks. |
+| **Workload-to-subnet SG binding** | Not yet | Pure `sg:` invariants evaluate conservatively at the Security Group layer unless you also assert `subnet:<name>` invariants. |
+| **Transit Gateway, AWS Network Firewall, live console drift** | Not yet | Offline analysis of Terraform plan JSON only; dynamic CIDRs unknown at plan time are not inferred from live AWS APIs. |
 
 ---
 

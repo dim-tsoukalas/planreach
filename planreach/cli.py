@@ -13,7 +13,7 @@ from planreach.engine.nacl_conflicts import analyze_all_nacls
 from planreach.engine.reachability import check_path_reachability
 from planreach.formatters import render_json, render_markdown, render_terminal
 from planreach.mcp_server import run_stdio_server
-from planreach.models.report import Severity
+from planreach.models.report import ReachabilityStatus, Severity
 from planreach.parsers.terraform_aws import load_terraform_plans
 
 
@@ -113,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 json.dumps(
                     {
+                        "status": res.status.value,
                         "reachable": res.reachable,
                         "source": args.source,
                         "destination": args.destination,
@@ -125,9 +126,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         else:
-            status = "REACHABLE" if res.reachable else "BLOCKED"
-            print(f"[{status}] {res.reason}")
-        return 0 if res.reachable else 2
+            status_label = {
+                ReachabilityStatus.REACHABLE: "REACHABLE",
+                ReachabilityStatus.UNREACHABLE: "BLOCKED",
+                ReachabilityStatus.UNKNOWN: "UNKNOWN",
+            }[res.status]
+            print(f"[{status_label}] {res.reason}")
+        if res.status == ReachabilityStatus.REACHABLE:
+            return 0
+        if res.status == ReachabilityStatus.UNREACHABLE:
+            return 2
+        return 3
 
     if args.command == "diff":
         report = analyze_plan_files(plan_paths=args.plans, invariants_path=args.invariants)

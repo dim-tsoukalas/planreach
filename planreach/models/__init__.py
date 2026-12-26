@@ -20,6 +20,7 @@ from planreach.models.report import (
     Finding,
     InvariantResult,
     PlanReachReport,
+    ReachabilityStatus,
     Severity,
 )
 
@@ -38,6 +39,7 @@ __all__ = [
     "NetworkSnapshot",
     "PlanReachReport",
     "PortSet",
+    "ReachabilityStatus",
     "Route",
     "RouteTable",
     "SecurityGroup",

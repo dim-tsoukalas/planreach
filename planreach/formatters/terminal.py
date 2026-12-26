@@ -50,7 +50,12 @@ def render_terminal(report: PlanReachReport) -> str:
         inv_table.add_column("Invariant")
         inv_table.add_column("Detail")
         for inv in report.invariant_results:
-            res_str = "[green]PASS[/green]" if inv.passed else "[bold red]FAIL[/bold red]"
+            if inv.passed:
+                res_str = "[green]PASS[/green]"
+            elif inv.status == "unknown":
+                res_str = "[bold yellow]UNKNOWN[/bold yellow]"
+            else:
+                res_str = "[bold red]FAIL[/bold red]"
             inv_table.add_row(
                 res_str,
                 f"[{sev_style[inv.severity]}]{inv.severity.value.upper()}[/]",

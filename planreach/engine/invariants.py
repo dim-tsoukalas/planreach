@@ -10,7 +10,7 @@ import yaml
 from planreach.engine.nacl_conflicts import EffectiveNACL
 from planreach.engine.reachability import check_path_reachability
 from planreach.models.network import NetworkSnapshot
-from planreach.models.report import Finding, InvariantResult, Severity
+from planreach.models.report import Finding, InvariantResult, ReachabilityStatus, Severity
 
 
 def load_invariants_yaml(path: str | Path) -> list[dict[str, Any]]:
@@ -52,22 +52,44 @@ def evaluate_invariants(
             res = check_path_reachability(
                 after_snapshot, after_nacls, src=src, dst=dst, protocol=proto, ports=ports
             )
-            passed = (not res.reachable) if assertion == "unreachable" else res.reachable
             expected_word = "UNREACHABLE" if assertion == "unreachable" else "REACHABLE"
-            actual_word = "REACHABLE" if res.reachable else "BLOCKED"
-            detail = (
-                f"Expected `{src}` -> `{dst}` ({proto}/{ports or 'all'}) **{expected_word}**; "
-                f"Actual: **{actual_word}**. {res.reason}"
-            )
-            results.append(
-                InvariantResult(
-                    name=name,
-                    assertion=assertion,
-                    passed=passed,
-                    severity=severity,
-                    detail=detail,
+
+            if res.status == ReachabilityStatus.UNKNOWN:
+                # Fail closed: unresolved or ambiguous endpoints NEVER satisfy a security invariant
+                results.append(
+                    InvariantResult(
+                        name=name,
+                        assertion=assertion,
+                        passed=False,
+                        status="unknown",
+                        severity=severity,
+                        detail=(
+                            f"Indeterminate (`UNKNOWN`) for `{src}` -> `{dst}` ({proto}/{ports or 'all'}): "
+                            f"{res.reason} Failing closed so typos or missing states never silently pass."
+                        ),
+                    )
                 )
-            )
+            else:
+                passed = (
+                    (res.status == ReachabilityStatus.UNREACHABLE)
+                    if assertion == "unreachable"
+                    else (res.status == ReachabilityStatus.REACHABLE)
+                )
+                actual_word = "REACHABLE" if res.status == ReachabilityStatus.REACHABLE else "BLOCKED"
+                detail = (
+                    f"Expected `{src}` -> `{dst}` ({proto}/{ports or 'all'}) **{expected_word}**; "
+                    f"Actual: **{actual_word}**. {res.reason}"
+                )
+                results.append(
+                    InvariantResult(
+                        name=name,
+                        assertion=assertion,
+                        passed=passed,
+                        status="passed" if passed else "failed",
+                        severity=severity,
+                        detail=detail,
+                    )
+                )
 
         elif assertion == "no_shadowed_rules":
             shadowed = [
@@ -87,6 +109,7 @@ def evaluate_invariants(
                     name=name,
                     assertion=assertion,
                     passed=passed,
+                    status="passed" if passed else "failed",
                     severity=severity,
                     detail=detail,
                 )
@@ -106,6 +129,7 @@ def evaluate_invariants(
                     name=name,
                     assertion=assertion,
                     passed=passed,
+                    status="passed" if passed else "failed",
                     severity=severity,
                     detail=detail,
                 )
@@ -124,6 +148,7 @@ def evaluate_invariants(
                     name=name,
                     assertion=assertion,
                     passed=passed,
+                    status="passed" if passed else "failed",
                     severity=severity,
                     detail=detail,
                 )
@@ -135,6 +160,7 @@ def evaluate_invariants(
                     name=name,
                     assertion=assertion or "unknown",
                     passed=False,
+                    status="unknown",
                     severity=Severity.HIGH,
                     detail=f"Unsupported invariant assertion type: `{assertion}`.",
                 )

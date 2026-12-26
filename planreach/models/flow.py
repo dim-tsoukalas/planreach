@@ -152,6 +152,29 @@ class IntervalSet:
         return False
 
 
+# Non-routable / private IPv4 and IPv6 ranges excluded from public Internet exposure
+_PRIVATE_NON_ROUTABLE_CIDRS: tuple[str, ...] = (
+    # IPv4 private, loopback, link-local, CGNAT, unspecified, multicast, reserved
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    # IPv6 unspecified, loopback, unique local (ULA), link-local, multicast
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+)
+
+
 @dataclass(frozen=True)
 class IPSet:
     """Exact IPv4 and/or IPv6 address set represented as normalized integer intervals."""
@@ -179,10 +202,23 @@ class IPSet:
         )
 
     @classmethod
+    def public_ipv4(cls) -> IPSet:
+        return _PUBLIC_IPV4
+
+    @classmethod
+    def public_ipv6(cls) -> IPSet:
+        return _PUBLIC_IPV6
+
+    @classmethod
+    def public_internet(cls) -> IPSet:
+        """All globally routable public IPv4 and IPv6 addresses (excluding private/RFC1918/ULA/etc.)."""
+        return _PUBLIC_INTERNET
+
+    @classmethod
     def from_cidr(cls, cidr: str) -> IPSet:
         raw = cidr.strip()
         if raw.lower() in ("internet", "any", "*"):
-            return cls.any_ipv4()
+            return cls.any_all()
         net = ipaddress.ip_network(raw, strict=False)
         lo = int(net.network_address)
         hi = int(net.broadcast_address)
@@ -226,6 +262,10 @@ class IPSet:
 
     def contains_internet(self) -> bool:
         return self.ipv4 == IntervalSet([(0, MAX_IPV4)]) or self.ipv6 == IntervalSet([(0, MAX_IPV6)])
+
+    def has_public_internet(self) -> bool:
+        """Return True if this IPSet overlaps any publicly routable IPv4 or IPv6 address."""
+        return not self.intersect(_PUBLIC_INTERNET).is_empty()
 
     def to_cidrs(self, limit: int = 8) -> list[str]:
         """Summarize exact integer intervals back into minimal CIDR blocks."""
@@ -506,3 +546,10 @@ class FlowSpace:
         if len(items) > max_items:
             return "; ".join(items[:max_items]) + f"; +{len(items) - max_items} more"
         return "; ".join(items)
+
+
+# Precomputed exact public-internet IP sets (initialized once at import time)
+_PRIVATE_IPSET = IPSet.from_cidrs(_PRIVATE_NON_ROUTABLE_CIDRS)
+_PUBLIC_IPV4 = IPSet.any_ipv4().subtract(_PRIVATE_IPSET)
+_PUBLIC_IPV6 = IPSet.any_ipv6().subtract(_PRIVATE_IPSET)
+_PUBLIC_INTERNET = IPSet.any_all().subtract(_PRIVATE_IPSET)

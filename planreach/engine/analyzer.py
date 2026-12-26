@@ -21,7 +21,7 @@ def analyze_plan_dicts(
 ) -> PlanReachReport:
     """Run all PlanReach deterministic verification engines on parsed Terraform plan dicts."""
     t0 = time.perf_counter()
-    parsed = parse_plan_dicts(plans)
+    parsed = parse_plan_dicts(plans, plan_labels=plan_labels)
 
     before_nacls, _ = analyze_all_nacls(parsed.before)
     after_nacls, nacl_findings = analyze_all_nacls(parsed.after)

@@ -1,22 +1,37 @@
-"""Deterministic before-vs-after reachability graph and path verification engine."""
+"""Deterministic before-vs-after reachability graph and path verification engine.
+
+Supports:
+  - Security Group layer: IPv4 + IPv6 + exact CIDR-union public Internet detection
+    (catches 0.0.0.0/0, ::/0, split equivalents like 0.0.0.0/1 + 128.0.0.0/1, and any
+    publicly routable CIDR) and stateful SG-to-SG edges.
+  - Subnet + Route Table + NACL layer: longest-prefix routing (IGW, NAT, local VPC,
+    VPC peering) + subnet-associated NACL forward and stateless ephemeral return checks.
+  - Explicit 3-state outcomes: REACHABLE, UNREACHABLE, UNKNOWN (fail-closed on missing
+    or ambiguous endpoints).
+"""
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 
 from planreach.engine.nacl_conflicts import EffectiveNACL
-from planreach.models.flow import FlowSpace, IPSet, PortSet, normalize_protocol
-from planreach.models.network import NetworkSnapshot, SecurityGroup
-from planreach.models.report import ConnectivityChange, Severity
+from planreach.models.flow import FlowRect, FlowSpace, IPSet, PortSet, normalize_protocol
+from planreach.models.network import NetworkSnapshot, Route, RouteTable, SecurityGroup, Subnet
+from planreach.models.report import ConnectivityChange, ReachabilityStatus, Severity
 
-INTERNET_LABEL = "0.0.0.0/0 (Internet)"
+INTERNET_LABEL = "Internet (Public IPv4/IPv6)"
 
 
 @dataclass
 class PathCheckResult:
-    reachable: bool
+    status: ReachabilityStatus
     allowed_space: FlowSpace
     reason: str
+
+    @property
+    def reachable(self) -> bool:
+        return self.status == ReachabilityStatus.REACHABLE
 
 
 def _sg_display_name(sg: SecurityGroup) -> str:
@@ -25,8 +40,14 @@ def _sg_display_name(sg: SecurityGroup) -> str:
     return sg.address
 
 
+def _subnet_display_name(sub: Subnet) -> str:
+    if sub.name:
+        return f"subnet:{sub.name} ({sub.address})"
+    return f"subnet:{sub.address}"
+
+
 def _sg_cidr_flows(sg: SecurityGroup, direction: str) -> FlowSpace:
-    """Union of all CIDR-based flows (IPv4/IPv6) for an SG in a given direction."""
+    """Exact union of all CIDR-based flows (IPv4 & IPv6) for an SG in a given direction."""
     space = FlowSpace.empty()
     for rule in sg.rules:
         if rule.direction != direction:
@@ -40,15 +61,22 @@ def _sg_cidr_flows(sg: SecurityGroup, direction: str) -> FlowSpace:
     return space
 
 
-def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
-    """Compute effective stateful FlowSpace allowed from src_sg -> dst_sg.
+def _sg_public_internet_flows(sg: SecurityGroup) -> FlowSpace:
+    """Exact FlowSpace of publicly routable IPv4/IPv6 traffic permitted by SG ingress rules.
 
-    In AWS, traffic from src_sg to dst_sg succeeds iff:
-      1. src_sg permits egress (either targeting dst_sg directly, self if same SG,
-         or via broad CIDR e.g. 0.0.0.0/0 / VPC CIDR).
-      2. dst_sg permits ingress (either referencing src_sg directly, self if same SG,
-         or via broad CIDR e.g. 0.0.0.0/0).
+    Computes the full interval union of ingress rules first, then intersects with
+    IPSet.public_internet() so dual-stack (::/0), split equivalent CIDRs (0.0.0.0/1 + 128.0.0.0/1),
+    and partial public CIDRs (e.g., 8.8.8.8/32) are all detected accurately.
     """
+    ingress = _sg_cidr_flows(sg, "ingress")
+    if ingress.is_empty():
+        return FlowSpace.empty()
+    pub_mask = FlowSpace.from_rule("all", IPSet.public_internet(), PortSet.all())
+    return ingress.intersect(pub_mask)
+
+
+def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
+    """Compute effective stateful FlowSpace allowed from src_sg -> dst_sg."""
     src_egress = FlowSpace.empty()
     for rule in src_sg.rules:
         if rule.direction != "egress":
@@ -62,20 +90,26 @@ def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
         if not matches_dst:
             continue
         ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-        # Use a canonical wildcard IP token for SG-to-SG graph edges
         src_egress = src_egress.union(FlowSpace.from_rule(rule.protocol, IPSet.any_ipv4(), ports))
 
     if src_egress.is_empty():
         return FlowSpace.empty()
 
     dst_ingress = FlowSpace.empty()
+    # Combine CIDR ingress first so split CIDRs covering 0.0.0.0/0 or ::/0 also match
+    dst_cidr_ingress = _sg_cidr_flows(dst_sg, "ingress")
+    for rect in dst_cidr_ingress.rects:
+        if rect.ips.contains_internet():
+            dst_ingress = dst_ingress.union(
+                FlowSpace.from_rule(rect.protocol, IPSet.any_ipv4(), rect.ports)
+            )
+
     for rule in dst_sg.rules:
         if rule.direction != "ingress":
             continue
         matches_src = (
             (rule.referenced_sg_ref == src_sg.address)
             or (rule.self_ref and src_sg.address == dst_sg.address)
-            or any(c in ("0.0.0.0/0", "::/0") for c in (*rule.cidr_blocks, *rule.ipv6_cidr_blocks))
         )
         if not matches_src:
             continue
@@ -85,56 +119,257 @@ def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
     return src_egress.intersect(dst_ingress)
 
 
-def _internet_to_sg_flows(sg: SecurityGroup, snapshot: NetworkSnapshot, nacls: dict[str, EffectiveNACL]) -> FlowSpace:
-    """Compute effective FlowSpace reachable from Internet (0.0.0.0/0 or ::/0) -> SG.
+# ---------------------------------------------------------------------------
+# Subnet, Route Table (longest-prefix match), and Associated NACL enforcement
+# ---------------------------------------------------------------------------
 
-    Evaluated conservatively at the Security Group layer (never falsely masked by
-    unassociated subnet NACLs).
-    """
-    _ = (snapshot, nacls)
-    pub_space = FlowSpace.empty()
-    for rule in sg.rules:
-        if rule.direction != "ingress":
-            continue
-        pub_cidrs = [c for c in (*rule.cidr_blocks, *rule.ipv6_cidr_blocks) if c in ("0.0.0.0/0", "::/0")]
-        if not pub_cidrs:
-            continue
-        ips = IPSet.from_cidrs(pub_cidrs)
-        ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-        pub_space = pub_space.union(FlowSpace.from_rule(rule.protocol, ips, ports))
 
-    return pub_space
+def _find_subnet_route_table(subnet: Subnet, snapshot: NetworkSnapshot) -> RouteTable | None:
+    """Locate the RouteTable governing `subnet` (explicit association first, else VPC main RT)."""
+    for rt in sorted(snapshot.route_tables.values(), key=lambda r: r.address):
+        if subnet.address in rt.associated_subnets or (
+            subnet.subnet_id and subnet.subnet_id in rt.associated_subnets
+        ):
+            return rt
+    resolved_vpc = snapshot.resolve_ref(subnet.vpc_ref)
+    if resolved_vpc:
+        for rt in sorted(snapshot.route_tables.values(), key=lambda r: r.address):
+            if rt.is_main and snapshot.resolve_ref(rt.vpc_ref) == resolved_vpc:
+                return rt
+    return None
+
+
+def _find_subnet_nacl(
+    subnet: Subnet,
+    snapshot: NetworkSnapshot,
+    nacls: dict[str, EffectiveNACL],
+) -> tuple[str | None, EffectiveNACL | None]:
+    """Locate the explicit NetworkACL associated with `subnet` (if any)."""
+    for addr, nacl in sorted(snapshot.nacls.items()):
+        if subnet.address in nacl.subnet_refs or (
+            subnet.subnet_id and subnet.subnet_id in nacl.subnet_refs
+        ):
+            if nacl.rules and addr in nacls:
+                return addr, nacls[addr]
+    return None, None
+
+
+def _longest_prefix_route(rt: RouteTable | None, dest_cidr: str) -> Route | None:
+    """Select the winning route for `dest_cidr` via longest-prefix matching."""
+    if rt is None:
+        return None
+    try:
+        target_net = ipaddress.ip_network(dest_cidr, strict=False)
+    except ValueError:
+        return None
+
+    best_route: Route | None = None
+    best_prefix = -1
+    for route in rt.routes:
+        try:
+            r_net = ipaddress.ip_network(route.destination_cidr, strict=False)
+        except ValueError:
+            continue
+        if r_net.version != target_net.version:
+            continue
+        if target_net.subnet_of(r_net) and r_net.prefixlen > best_prefix:
+            best_prefix = r_net.prefixlen
+            best_route = route
+    return best_route
+
+
+def _apply_stateless_nacl_bidirectional(
+    candidate: FlowSpace,
+    fwd_allow: FlowSpace,
+    rev_allow: FlowSpace,
+) -> FlowSpace:
+    """Filter `candidate` through NACL forward allow AND verify stateless return-port coverage."""
+    fwd_allowed = candidate.intersect(fwd_allow)
+    if fwd_allowed.is_empty():
+        return FlowSpace.empty()
+
+    ephemeral = PortSet.ephemeral_aws()
+    surviving: list[FlowRect] = []
+    for rect in fwd_allowed.rects:
+        if rect.protocol not in ("tcp", "udp"):
+            surviving.append(rect)
+            continue
+        # Return traffic for TCP/UDP flows requires ephemeral ports (1024-65535) in reverse direction
+        rev_probe = FlowSpace([FlowRect(rect.protocol, rect.ips, ephemeral)])
+        rev_matched = rev_probe.intersect(rev_allow)
+        if not rev_matched.is_empty():
+            # Keep only the IP subset that actually has return-path coverage
+            return_ips = IPSet.empty()
+            for r_rect in rev_matched.rects:
+                return_ips = return_ips.union(r_rect.ips)
+            kept_ips = rect.ips.intersect(return_ips)
+            if not kept_ips.is_empty():
+                surviving.append(FlowRect(rect.protocol, kept_ips, rect.ports))
+    return FlowSpace(surviving)
+
+
+def _internet_to_subnet_flows(
+    subnet: Subnet,
+    snapshot: NetworkSnapshot,
+    nacls: dict[str, EffectiveNACL],
+) -> tuple[FlowSpace, str]:
+    """Compute effective Internet -> Subnet FlowSpace enforcing Route Table (IGW) + associated NACL."""
+    rt = _find_subnet_route_table(subnet, snapshot)
+    if rt is None:
+        return FlowSpace.empty(), f"No Route Table associated with `{_subnet_display_name(subnet)}`."
+
+    v4_route = _longest_prefix_route(rt, "0.0.0.0/0")
+    v6_route = _longest_prefix_route(rt, "::/0")
+
+    routed_ips = IPSet.empty()
+    route_notes: list[str] = []
+    if v4_route and v4_route.target_type == "igw":
+        routed_ips = routed_ips.union(IPSet.public_ipv4())
+        route_notes.append(f"IPv4 via IGW ({v4_route.target_ref})")
+    if v6_route and v6_route.target_type == "igw":
+        routed_ips = routed_ips.union(IPSet.public_ipv6())
+        route_notes.append(f"IPv6 via IGW ({v6_route.target_ref})")
+
+    if routed_ips.is_empty():
+        target_desc = v4_route.target_type if v4_route else "no default route"
+        return (
+            FlowSpace.empty(),
+            f"Blocked by Route Table `{rt.address}`: inbound Internet requires an IGW route (found `{target_desc}`).",
+        )
+
+    candidate = FlowSpace.from_rule("all", routed_ips, PortSet.all())
+    nacl_addr, eff_nacl = _find_subnet_nacl(subnet, snapshot, nacls)
+    if eff_nacl is None:
+        return (
+            candidate,
+            f"Routed ({', '.join(route_notes)}) with default allow-all NACL.",
+        )
+
+    effective = _apply_stateless_nacl_bidirectional(
+        candidate, eff_nacl.ingress_allow, eff_nacl.egress_allow
+    )
+    if effective.is_empty():
+        return (
+            FlowSpace.empty(),
+            f"Blocked by NACL `{nacl_addr}` (ingress deny or missing stateless egress return ports 1024-65535).",
+        )
+    return (
+        effective,
+        f"Routed ({', '.join(route_notes)}) and permitted by NACL `{nacl_addr}` (forward + return).",
+    )
+
+
+def _check_subnet_to_subnet(
+    src_sub: Subnet,
+    dst_sub: Subnet,
+    snapshot: NetworkSnapshot,
+    nacls: dict[str, EffectiveNACL],
+    norm_proto: str,
+    req_ports: PortSet,
+) -> PathCheckResult:
+    """Verify subnet-to-subnet routing (local VPC or peering) and both subnets' associated NACLs."""
+    if not src_sub.cidr_block or not dst_sub.cidr_block:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason="Cannot evaluate subnet-to-subnet reachability: missing subnet CIDR block(s).",
+        )
+
+    src_vpc = snapshot.resolve_ref(src_sub.vpc_ref)
+    dst_vpc = snapshot.resolve_ref(dst_sub.vpc_ref)
+
+    same_vpc = bool(src_vpc and dst_vpc and src_vpc == dst_vpc)
+    if not same_vpc:
+        src_rt = _find_subnet_route_table(src_sub, snapshot)
+        dst_rt = _find_subnet_route_table(dst_sub, snapshot)
+        fwd_r = _longest_prefix_route(src_rt, dst_sub.cidr_block)
+        rev_r = _longest_prefix_route(dst_rt, src_sub.cidr_block)
+        if not (fwd_r and fwd_r.target_type == "peering" and rev_r and rev_r.target_type == "peering"):
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Blocked by routing: `{_subnet_display_name(src_sub)}` and "
+                    f"`{_subnet_display_name(dst_sub)}` are in different VPCs without bidirectional peering routes."
+                ),
+            )
+
+    src_ips = IPSet.from_cidr(src_sub.cidr_block)
+    dst_ips = IPSet.from_cidr(dst_sub.cidr_block)
+
+    # Check source subnet NACL egress (to dst_ips) & return ingress (from dst_ips)
+    src_nacl_addr, src_nacl = _find_subnet_nacl(src_sub, snapshot, nacls)
+    out_query = FlowSpace.from_rule(norm_proto, dst_ips, req_ports)
+    if src_nacl is not None:
+        out_eff = _apply_stateless_nacl_bidirectional(
+            out_query, src_nacl.egress_allow, src_nacl.ingress_allow
+        )
+        if out_eff.is_empty():
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=f"Blocked by source subnet NACL `{src_nacl_addr}` (egress or return ingress).",
+            )
+
+    # Check destination subnet NACL ingress (from src_ips) & return egress (to src_ips)
+    dst_nacl_addr, dst_nacl = _find_subnet_nacl(dst_sub, snapshot, nacls)
+    in_query = FlowSpace.from_rule(norm_proto, src_ips, req_ports)
+    if dst_nacl is not None:
+        in_eff = _apply_stateless_nacl_bidirectional(
+            in_query, dst_nacl.ingress_allow, dst_nacl.egress_allow
+        )
+        if in_eff.is_empty():
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=f"Blocked by destination subnet NACL `{dst_nacl_addr}` (ingress or return egress).",
+            )
+        allowed = in_eff
+    else:
+        allowed = in_query
+
+    route_kind = "VPC local route" if same_vpc else "VPC peering route"
+    return PathCheckResult(
+        status=ReachabilityStatus.REACHABLE,
+        allowed_space=allowed,
+        reason=(
+            f"Allowed from `{_subnet_display_name(src_sub)}` to `{_subnet_display_name(dst_sub)}` "
+            f"on `{norm_proto}:{req_ports.format()}` via {route_kind} and associated NACLs."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Graph collection & Before -> After Connectivity Diff
+# ---------------------------------------------------------------------------
 
 
 def _collect_edges(
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
 ) -> dict[tuple[str, str], FlowSpace]:
-    """Build normalized effective edge map {(src_label, dst_label): FlowSpace} for diffing."""
+    """Build normalized effective edge map {(src_key, dst_key): FlowSpace} for diffing."""
     edges: dict[tuple[str, str], FlowSpace] = {}
     sgs = sorted(snapshot.security_groups.values(), key=lambda s: s.address)
 
-    # 1. Internet -> SG and private CIDR -> SG
+    # 1. Security Group layer: Internet (exact public IPv4/IPv6 union) -> SG and private CIDR -> SG
+    pub_mask = FlowSpace.from_rule("all", IPSet.public_internet(), PortSet.all())
     for sg in sgs:
         dst_key = sg.address
-        inet_space = _internet_to_sg_flows(sg, snapshot, nacls)
-        if not inet_space.is_empty():
-            edges[(INTERNET_LABEL, dst_key)] = inet_space
+        total_ingress = _sg_cidr_flows(sg, "ingress")
+        if not total_ingress.is_empty():
+            public_part = total_ingress.intersect(pub_mask)
+            if not public_part.is_empty():
+                edges[(INTERNET_LABEL, dst_key)] = public_part
 
-        # Non-internet explicit CIDR ingress rules
-        for rule in sg.rules:
-            if rule.direction != "ingress":
-                continue
-            for cidr in (*rule.cidr_blocks, *rule.ipv6_cidr_blocks):
-                if cidr in ("0.0.0.0/0", "::/0"):
-                    continue
-                ips = IPSet.from_cidr(cidr)
-                ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-                fs = FlowSpace.from_rule(rule.protocol, ips, ports)
-                key = (cidr, dst_key)
+            private_part = total_ingress.subtract(pub_mask)
+            for rect in private_part.rects:
+                cidr_label = rect.ips.format(limit=2)
+                key = (cidr_label, dst_key)
+                fs = FlowSpace([rect])
                 edges[key] = edges[key].union(fs) if key in edges else fs
 
-    # 2. SG -> SG (only emit edges where an explicit SG reference exists in either direction or self)
+    # 2. Security Group -> Security Group edges
     sg_pairs_of_interest: set[tuple[str, str]] = set()
     for sg in sgs:
         for rule in sg.rules:
@@ -153,12 +388,24 @@ def _collect_edges(
         if not fs.is_empty():
             edges[(src_addr, dst_addr)] = fs
 
+    # 3. Subnet layer: Internet -> Subnet (Route Table IGW + Associated NACL)
+    for sub in sorted(snapshot.subnets.values(), key=lambda s: s.address):
+        sub_flows, _ = _internet_to_subnet_flows(sub, snapshot, nacls)
+        if not sub_flows.is_empty():
+            edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = sub_flows
+
     return edges
 
 
 def _format_endpoint(key: str, before: NetworkSnapshot, after: NetworkSnapshot) -> str:
     if key == INTERNET_LABEL:
         return INTERNET_LABEL
+    if key.startswith("subnet::"):
+        addr = key[len("subnet::") :]
+        sub = after.subnets.get(addr) or before.subnets.get(addr)
+        if sub:
+            return _subnet_display_name(sub)
+        return addr
     sg = after.security_groups.get(key) or before.security_groups.get(key)
     if sg:
         return _sg_display_name(sg)
@@ -187,6 +434,7 @@ def compute_connectivity_diff(
 
         src_disp = _format_endpoint(src_key, before, after)
         dst_disp = _format_endpoint(dst_key, before, after)
+        layer_hint = "Route Table/NACL" if dst_key.startswith("subnet::") else "Security Group"
 
         if not opened.is_empty():
             sev = Severity.HIGH if src_key == INTERNET_LABEL else Severity.MEDIUM
@@ -198,13 +446,12 @@ def compute_connectivity_diff(
                         destination=dst_disp,
                         protocol=proto,
                         ports=port_summary,
-                        reason="Planned SG/NACL rule addition or expansion",
+                        reason=f"Planned {layer_hint} rule addition or expansion",
                         severity=sev,
                     )
                 )
 
         if not removed.is_empty():
-            # Breaking an existing SG-to-SG service path is a major outage risk
             sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
             for proto, port_summary in _group_by_protocol(removed):
                 changes.append(
@@ -214,7 +461,7 @@ def compute_connectivity_diff(
                         destination=dst_disp,
                         protocol=proto,
                         ports=port_summary,
-                        reason="Existing SG/NACL rule removed or narrowed in plan",
+                        reason=f"Existing {layer_hint} rule removed or narrowed in plan",
                         severity=sev,
                     )
                 )
@@ -235,6 +482,20 @@ def _group_by_protocol(space: FlowSpace) -> list[tuple[str, str]]:
     return [(proto, ports.format()) for proto, ports in sorted(by_proto.items())]
 
 
+# ---------------------------------------------------------------------------
+# Point-to-Point Reachability Query (3-state: REACHABLE / UNREACHABLE / UNKNOWN)
+# ---------------------------------------------------------------------------
+
+
+def _is_subnet_selector(sel: str, snapshot: NetworkSnapshot) -> bool:
+    s = sel.strip()
+    if s.startswith("subnet:") or s.startswith("subnet-") or s.startswith("aws_subnet."):
+        return True
+    if "::aws_subnet." in s:
+        return True
+    return s in snapshot.subnets
+
+
 def check_path_reachability(
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
@@ -243,68 +504,156 @@ def check_path_reachability(
     protocol: str = "tcp",
     ports: str | int | None = None,
 ) -> PathCheckResult:
-    """Deterministically verify if `src` can reach `dst` on `protocol`/`ports` in `snapshot`."""
+    """Deterministically verify if `src` can reach `dst` on `protocol`/`ports` in `snapshot`.
+
+    Returns explicit 3-state outcome: REACHABLE, UNREACHABLE, or UNKNOWN (never silently
+    treats missing/ambiguous endpoints as UNREACHABLE).
+    """
     norm_proto = normalize_protocol(protocol)
     req_ports = PortSet.from_spec(ports)
-    dst_sg = snapshot.find_security_group(dst)
+    src_clean = src.strip()
+    src_lower = src_clean.lower()
 
-    if dst_sg is None:
+    # Case A: Destination is a Subnet (`subnet:<name>`, `aws_subnet.*`, or `subnet-...`)
+    if _is_subnet_selector(dst, snapshot):
+        dst_sub, dst_err = snapshot.resolve_subnet(dst)
+        if dst_sub is None:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=dst_err or f"Destination subnet `{dst}` could not be resolved.",
+            )
+
+        if src_lower in ("internet", "any", "*", "0.0.0.0/0", "::/0"):
+            if src_lower == "0.0.0.0/0":
+                req_ips = IPSet.public_ipv4()
+            elif src_lower == "::/0":
+                req_ips = IPSet.public_ipv6()
+            else:
+                req_ips = IPSet.public_internet()
+
+            sub_allowed, sub_note = _internet_to_subnet_flows(dst_sub, snapshot, nacls)
+            query = FlowSpace.from_rule(norm_proto, req_ips, req_ports)
+            matched = query.intersect(sub_allowed)
+            if not matched.is_empty():
+                return PathCheckResult(
+                    status=ReachabilityStatus.REACHABLE,
+                    allowed_space=matched,
+                    reason=(
+                        f"Allowed from Internet to `{_subnet_display_name(dst_sub)}` on "
+                        f"`{matched.format_summary()}` ({sub_note})"
+                    ),
+                )
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=f"Blocked from Internet to `{_subnet_display_name(dst_sub)}`: {sub_note}",
+            )
+
+        if _is_subnet_selector(src_clean, snapshot):
+            src_sub, src_err = snapshot.resolve_subnet(src_clean)
+            if src_sub is None:
+                return PathCheckResult(
+                    status=ReachabilityStatus.UNKNOWN,
+                    allowed_space=FlowSpace.empty(),
+                    reason=src_err or f"Source subnet `{src}` could not be resolved.",
+                )
+            return _check_subnet_to_subnet(src_sub, dst_sub, snapshot, nacls, norm_proto, req_ports)
+
         return PathCheckResult(
-            reachable=False,
+            status=ReachabilityStatus.UNKNOWN,
             allowed_space=FlowSpace.empty(),
-            reason=f"Destination Security Group `{dst}` not found in modeled snapshot.",
+            reason=f"Unsupported source `{src}` for Subnet destination `{dst}`; use 'internet' or 'subnet:<name>'.",
         )
 
-    src_clean = src.strip().lower()
-    if src_clean in ("internet", "0.0.0.0/0", "::/0", "any", "*"):
-        req_ips = IPSet.any_ipv4() if src_clean != "::/0" else IPSet.any_ipv6()
+    # Case B: Destination is a Security Group
+    dst_sg, dst_err = snapshot.resolve_security_group(dst)
+    if dst_sg is None:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=dst_err or f"Destination Security Group `{dst}` not found in modeled snapshot.",
+        )
+
+    # B1: Source is Internet (IPv4 + IPv6 + equivalent split CIDRs)
+    if src_lower in ("internet", "any", "*", "0.0.0.0/0", "::/0"):
+        if src_lower == "0.0.0.0/0":
+            req_ips = IPSet.public_ipv4()
+        elif src_lower == "::/0":
+            req_ips = IPSet.public_ipv6()
+        else:
+            req_ips = IPSet.public_internet()
+
         query = FlowSpace.from_rule(norm_proto, req_ips, req_ports)
-        allowed = _internet_to_sg_flows(dst_sg, snapshot, nacls)
+        allowed = _sg_public_internet_flows(dst_sg)
         matched = query.intersect(allowed)
         if not matched.is_empty():
             return PathCheckResult(
-                reachable=True,
+                status=ReachabilityStatus.REACHABLE,
                 allowed_space=matched,
-                reason=f"Allowed from Internet to `{_sg_display_name(dst_sg)}` on `{matched.format_summary()}`.",
+                reason=(
+                    f"Allowed from Internet to `{_sg_display_name(dst_sg)}` on "
+                    f"`{matched.format_summary()}` (Security Group layer)."
+                ),
             )
         return PathCheckResult(
-            reachable=False,
+            status=ReachabilityStatus.UNREACHABLE,
             allowed_space=FlowSpace.empty(),
-            reason=f"Blocked: no public internet ingress path to `{_sg_display_name(dst_sg)}` on `{norm_proto}:{req_ports.format()}`.",
+            reason=(
+                f"Blocked at Security Group layer: no public IPv4/IPv6 ingress path to "
+                f"`{_sg_display_name(dst_sg)}` on `{norm_proto}:{req_ports.format()}`."
+            ),
         )
 
-    # Check if source is a Security Group
-    src_sg = snapshot.find_security_group(src)
+    # B2: Source is explicitly a Security Group selector (`sg:...` or `aws_security_group.*` or `sg-...`)
+    explicit_sg_src = (
+        src_clean.startswith("sg:")
+        or src_clean.startswith("sg-")
+        or src_clean.startswith("aws_security_group.")
+        or "::aws_security_group." in src_clean
+    )
+    src_sg, src_sg_err = snapshot.resolve_security_group(src_clean)
     if src_sg is not None:
         query = FlowSpace.from_rule(norm_proto, IPSet.any_ipv4(), req_ports)
         allowed = _sg_to_sg_flows(src_sg, dst_sg)
         matched = query.intersect(allowed)
         if not matched.is_empty():
             return PathCheckResult(
-                reachable=True,
+                status=ReachabilityStatus.REACHABLE,
                 allowed_space=matched,
                 reason=(
                     f"Allowed from `{_sg_display_name(src_sg)}` to `{_sg_display_name(dst_sg)}` "
-                    f"on `{norm_proto}:{req_ports.format()}`."
+                    f"on `{norm_proto}:{req_ports.format()}` (Security Group layer)."
                 ),
             )
         return PathCheckResult(
-            reachable=False,
+            status=ReachabilityStatus.UNREACHABLE,
             allowed_space=FlowSpace.empty(),
             reason=(
-                f"Blocked: `{_sg_display_name(src_sg)}` cannot reach `{_sg_display_name(dst_sg)}` "
-                f"on `{norm_proto}:{req_ports.format()}` (missing egress or ingress rule)."
+                f"Blocked at Security Group layer: `{_sg_display_name(src_sg)}` cannot reach "
+                f"`{_sg_display_name(dst_sg)}` on `{norm_proto}:{req_ports.format()}` "
+                f"(missing egress or ingress rule)."
             ),
         )
 
-    # Otherwise treat source as CIDR block
+    if explicit_sg_src:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=src_sg_err or f"Source Security Group `{src}` could not be resolved.",
+        )
+
+    # B3: Source is a CIDR / IP address (evaluated against full union of SG ingress CIDRs)
     try:
-        src_ips = IPSet.from_cidr(src)
+        src_ips = IPSet.from_cidr(src_clean)
     except ValueError:
         return PathCheckResult(
-            reachable=False,
+            status=ReachabilityStatus.UNKNOWN,
             allowed_space=FlowSpace.empty(),
-            reason=f"Source `{src}` could not be resolved as a Security Group, 'internet', or CIDR.",
+            reason=(
+                src_sg_err
+                or f"Source `{src}` could not be resolved as a Security Group, 'internet', or valid CIDR."
+            ),
         )
 
     query = FlowSpace.from_rule(norm_proto, src_ips, req_ports)
@@ -312,12 +661,18 @@ def check_path_reachability(
     matched = query.intersect(ingress)
     if not matched.is_empty():
         return PathCheckResult(
-            reachable=True,
+            status=ReachabilityStatus.REACHABLE,
             allowed_space=matched,
-            reason=f"Allowed from CIDR `{src}` to `{_sg_display_name(dst_sg)}` on `{matched.format_summary()}`.",
+            reason=(
+                f"Allowed from CIDR `{src_clean}` to `{_sg_display_name(dst_sg)}` on "
+                f"`{matched.format_summary()}` (Security Group layer)."
+            ),
         )
     return PathCheckResult(
-        reachable=False,
+        status=ReachabilityStatus.UNREACHABLE,
         allowed_space=FlowSpace.empty(),
-        reason=f"Blocked: CIDR `{src}` cannot reach `{_sg_display_name(dst_sg)}` on `{norm_proto}:{req_ports.format()}`.",
+        reason=(
+            f"Blocked at Security Group layer: CIDR `{src_clean}` cannot reach "
+            f"`{_sg_display_name(dst_sg)}` on `{norm_proto}:{req_ports.format()}`."
+        ),
     )

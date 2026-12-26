@@ -7,7 +7,9 @@ the plan's `configuration` expression graph and supporting multi-plan merging.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ SUPPORTED_RESOURCE_TYPES: frozenset[str] = frozenset(
         "aws_route_table",
         "aws_route",
         "aws_route_table_association",
+        "aws_main_route_table_association",
         "aws_internet_gateway",
         "aws_nat_gateway",
         "aws_vpc_peering_connection",
@@ -275,12 +278,19 @@ def _build_snapshot_from_resources(
 
         elif rtype == "aws_security_group":
             sg_id = values.get("id")
-            sg = SecurityGroup(
-                address=addr,
-                sg_id=sg_id,
-                name=_extract_tag_name(values),
-                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
-            )
+            # If the same cloud SG ID was already registered by another state, merge rules into it
+            if sg_id and sg_id in snapshot.id_to_address and snapshot.id_to_address[sg_id] in snapshot.security_groups:
+                sg = snapshot.security_groups[snapshot.id_to_address[sg_id]]
+            else:
+                sg = SecurityGroup(
+                    address=addr,
+                    sg_id=sg_id,
+                    name=_extract_tag_name(values),
+                    vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+                )
+                snapshot.security_groups[addr] = sg
+                if sg_id:
+                    snapshot.id_to_address[sg_id] = addr
             for direction in ("ingress", "egress"):
                 inline_rules = values.get(direction) or []
                 if isinstance(inline_rules, list) and len(inline_rules) > 0:
@@ -341,9 +351,10 @@ def _build_snapshot_from_resources(
                                     is_inline=True,
                                 )
                             )
-            snapshot.security_groups[addr] = sg
-            if sg_id:
-                snapshot.id_to_address[sg_id] = addr
+            if sg.address not in snapshot.security_groups:
+                snapshot.security_groups[sg.address] = sg
+            if sg_id and sg_id not in snapshot.id_to_address:
+                snapshot.id_to_address[sg_id] = sg.address
 
         elif rtype == "aws_network_acl":
             nacl_id = values.get("id")
@@ -524,6 +535,22 @@ def _build_snapshot_from_resources(
                 if resolved_sub not in snapshot.route_tables[resolved_rt].associated_subnets:
                     snapshot.route_tables[resolved_rt].associated_subnets.append(resolved_sub)
 
+        elif rtype == "aws_main_route_table_association":
+            raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
+            resolved_rt = snapshot.resolve_ref(raw_rt)
+            if resolved_rt and resolved_rt in snapshot.route_tables:
+                snapshot.route_tables[resolved_rt].is_main = True
+
+    # Normalize NACL subnet_refs and RouteTable associated_subnets to canonical addresses
+    for nacl in snapshot.nacls.values():
+        nacl.subnet_refs = sorted(
+            {snapshot.resolve_ref(s) or s for s in nacl.subnet_refs}
+        )
+    for rt in snapshot.route_tables.values():
+        rt.associated_subnets = sorted(
+            {snapshot.resolve_ref(s) or s for s in rt.associated_subnets}
+        )
+
     # Normalize SG references inside rules after all IDs are registered
     for sg in snapshot.security_groups.values():
         for rule in sg.rules:
@@ -557,22 +584,100 @@ def _resources_from_resource_changes(
     return out
 
 
-def parse_plan_dicts(plans: list[dict[str, Any]]) -> ParsedPlanPair:
+def _compute_plan_namespaces(
+    plans: list[dict[str, Any]],
+    plan_labels: list[str] | None,
+) -> list[str]:
+    """Compute order-independent namespace prefixes for multi-plan merges.
+
+    Single-plan inputs use no prefix (''). Multi-plan inputs use unique sanitized file
+    stems (when labels are unique) or deterministic content hashes so merging [A, B]
+    and [B, A] never overwrites colliding Terraform addresses and yields identical results.
+    """
+    if len(plans) <= 1:
+        return [""] * len(plans)
+
+    if plan_labels and len(plan_labels) == len(plans):
+        stems = [
+            re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(lbl).stem).strip("_") or "plan"
+            for lbl in plan_labels
+        ]
+        if len(set(stems)) == len(stems):
+            return stems
+
+    namespaces: list[str] = []
+    seen: dict[str, int] = {}
+    for plan in plans:
+        digest = hashlib.sha256(
+            json.dumps(plan, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:8]
+        base = f"s_{digest}"
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        namespaces.append(base if count == 0 else f"{base}_{count}")
+    return namespaces
+
+
+def _namespace_resources(
+    resources: list[dict[str, Any]],
+    namespace: str,
+) -> list[dict[str, Any]]:
+    if not namespace:
+        return resources
+    out: list[dict[str, Any]] = []
+    for res in resources:
+        cloned = dict(res)
+        addr = str(res.get("address") or "")
+        cloned["address"] = f"{namespace}::{addr}" if addr else addr
+        out.append(cloned)
+    return out
+
+
+def _namespace_config_refs(
+    config_refs: dict[str, dict[str, str]],
+    namespace: str,
+) -> dict[str, dict[str, str]]:
+    if not namespace:
+        return config_refs
+    out: dict[str, dict[str, str]] = {}
+    for res_addr, fields in config_refs.items():
+        ns_addr = f"{namespace}::{res_addr}"
+        out[ns_addr] = {
+            fname: (f"{namespace}::{target}" if "::" not in target else target)
+            for fname, target in fields.items()
+        }
+    return out
+
+
+def parse_plan_dicts(
+    plans: list[dict[str, Any]],
+    plan_labels: list[str] | None = None,
+) -> ParsedPlanPair:
     """Parse one or more Terraform plan JSON dicts into merged Before/After NetworkSnapshots."""
     before_snap = NetworkSnapshot()
     after_snap = NetworkSnapshot()
     all_changes: list[dict[str, Any]] = []
+    namespaces = _compute_plan_namespaces(plans, plan_labels)
 
-    before_resources_all: list[tuple[list[dict[str, Any]], dict[str, dict[str, str]]]] = []
-    after_resources_all: list[tuple[list[dict[str, Any]], dict[str, dict[str, str]]]] = []
+    merged_before_res: list[dict[str, Any]] = []
+    merged_after_res: list[dict[str, Any]] = []
+    merged_refs: dict[str, dict[str, str]] = {}
 
-    for plan in plans:
-        config_refs = _extract_config_refs(plan.get("configuration"))
+    # Sort plan entries by namespace before building snapshots so merging is strictly order-independent
+    indexed_entries: list[tuple[str, dict[str, Any]]] = sorted(
+        zip(namespaces, plans), key=lambda pair: pair[0]
+    )
+
+    for ns, plan in indexed_entries:
+        config_refs = _namespace_config_refs(_extract_config_refs(plan.get("configuration")), ns)
         rchanges = plan.get("resource_changes") or []
         all_changes.extend(rchanges)
 
         prior_root = (plan.get("prior_state") or {}).get("values", {}).get("root_module")
-        planned_root = (plan.get("planned_values") or {}).get("root_module")
+        planned_root = (plan.get("planned_values") or {}).get("values", {}).get("root_module")
+        # Standard Terraform plan JSON places planned resources at planned_values.root_module
+        if planned_root is None:
+            planned_root = (plan.get("planned_values") or {}).get("root_module")
 
         before_res = _collect_module_resources(prior_root)
         if not before_res and rchanges:
@@ -582,19 +687,9 @@ def parse_plan_dicts(plans: list[dict[str, Any]]) -> ParsedPlanPair:
         if not after_res and rchanges:
             after_res = _resources_from_resource_changes(rchanges, "after")
 
-        before_resources_all.append((before_res, config_refs))
-        after_resources_all.append((after_res, config_refs))
-
-    # Merge across multiple plans cleanly (combine resources + config_refs so cross-plan IDs resolve)
-    merged_before_res: list[dict[str, Any]] = []
-    merged_after_res: list[dict[str, Any]] = []
-    merged_refs: dict[str, dict[str, str]] = {}
-    for res_list, refs in before_resources_all:
-        merged_before_res.extend(res_list)
-        merged_refs.update(refs)
-    for res_list, refs in after_resources_all:
-        merged_after_res.extend(res_list)
-        merged_refs.update(refs)
+        merged_before_res.extend(_namespace_resources(before_res, ns))
+        merged_after_res.extend(_namespace_resources(after_res, ns))
+        merged_refs.update(config_refs)
 
     _build_snapshot_from_resources(merged_before_res, merged_refs, before_snap)
     _build_snapshot_from_resources(merged_after_res, merged_refs, after_snap)
@@ -609,6 +704,7 @@ def parse_plan_dicts(plans: list[dict[str, Any]]) -> ParsedPlanPair:
 def load_terraform_plans(plan_paths: list[str | Path]) -> ParsedPlanPair:
     """Load and parse one or more `terraform show -json` files from disk."""
     dicts: list[dict[str, Any]] = []
+    labels: list[str] = []
     for p in plan_paths:
         path = Path(p)
         if not path.exists():
@@ -618,4 +714,5 @@ def load_terraform_plans(plan_paths: list[str | Path]) -> ParsedPlanPair:
         if not isinstance(data, dict):
             raise ValueError(f"Expected JSON object in Terraform plan file: {path}")
         dicts.append(data)
-    return parse_plan_dicts(dicts)
+        labels.append(str(path))
+    return parse_plan_dicts(dicts, plan_labels=labels)

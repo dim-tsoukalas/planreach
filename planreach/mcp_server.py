@@ -110,6 +110,7 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             parsed.after, after_nacls, src=src, dst=dst, protocol=proto, ports=ports
         )
         payload = {
+            "status": result.status.value,
             "reachable": result.reachable,
             "source": src,
             "destination": dst,

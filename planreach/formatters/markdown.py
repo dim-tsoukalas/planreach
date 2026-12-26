@@ -60,11 +60,12 @@ def render_markdown(report: PlanReachReport, include_cta: bool = True) -> str:
     lines.append(f"| **{conf_status}** | Policy Conflicts & Traps | {conf_summary} |")
     lines.append("")
 
-    # Failed Invariants
+    # Failed / Unknown Invariants
     if failed_inv:
         lines.append("### Invariant Violations")
         for inv in failed_inv:
-            lines.append(f"- **[{inv.severity.value.upper()}] `{inv.name}` FAILED**")
+            outcome = "UNKNOWN (FAIL-CLOSED)" if inv.status == "unknown" else "FAILED"
+            lines.append(f"- **[{inv.severity.value.upper()}] `{inv.name}` {outcome}**")
             lines.append(f"  - {inv.detail}")
         lines.append("")
 

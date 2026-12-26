@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,8 +19,8 @@ class TestCLIAndMCP(unittest.TestCase):
     def test_cli_diff_markdown_and_exit_code(self) -> None:
         plan_path = str(EXAMPLES_DIR / "plan.json")
         inv_path = str(EXAMPLES_DIR / "planreach.yaml")
-        out_file = Path("/tmp/planreach_test_report.md")
-        try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = Path(tmpdir) / "planreach_test_report.md"
             rc = cli_main(
                 [
                     "diff",
@@ -37,9 +38,6 @@ class TestCLIAndMCP(unittest.TestCase):
             self.assertIn(PR_COMMENT_MARKER, content)
             self.assertIn("NACL_SHADOWED_CONTRADICTION", content)
             self.assertIn("NACL_STATELESS_RETURN_TRAP", content)
-        finally:
-            if out_file.exists():
-                out_file.unlink()
 
     def test_cli_check_command(self) -> None:
         plan_path = str(EXAMPLES_DIR / "plan.json")
@@ -54,6 +52,12 @@ class TestCLIAndMCP(unittest.TestCase):
             ["check", plan_path, "--from", "sg:prod-app", "--to", "sg:prod-db", "--ports", "5432"]
         )
         self.assertEqual(rc_ok, 0)
+
+        # Missing SG returns UNKNOWN -> exit code 3 (fail-closed)
+        rc_unknown = cli_main(
+            ["check", plan_path, "--from", "internet", "--to", "sg:does-not-exist", "--ports", "5432"]
+        )
+        self.assertEqual(rc_unknown, 3)
 
     def test_mcp_initialize_list_and_tool_calls(self) -> None:
         plan_path = str(EXAMPLES_DIR / "plan.json")

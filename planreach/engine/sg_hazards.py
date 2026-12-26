@@ -54,8 +54,11 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
                 )
             )
 
-    # 2. Sensitive port exposure to 0.0.0.0/0 or ::/0
+    # 2. Sensitive port exposure to public Internet (IPv4, IPv6, and equivalent split CIDRs like 0.0.0.0/1 + 128.0.0.0/1)
     for addr, sg in sorted(after.security_groups.items()):
+        # Aggregate all ingress rules by sensitive port so split CIDRs across rules are caught
+        port_ips: dict[int, IPSet] = {}
+        port_sources: dict[int, list[str]] = {}
         for rule in sg.rules:
             if rule.direction != "ingress":
                 continue
@@ -63,32 +66,41 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
             if not all_cidrs:
                 continue
             ips = IPSet.from_cidrs(all_cidrs)
-            if not ips.contains_internet():
-                continue
             proto = normalize_protocol(rule.protocol)
             if proto not in ("tcp", "all"):
                 continue
             ports = PortSet.from_range(rule.from_port, rule.to_port, proto)
-            exposed = [
-                f"{port}/{svc}"
-                for port, svc in SENSITIVE_PORTS.items()
-                if ports.intervals.contains(port)
-            ]
-            if exposed:
-                findings.append(
-                    Finding(
-                        code="SG_SENSITIVE_PUBLIC_EXPOSURE",
-                        severity=Severity.CRITICAL,
-                        title=f"Public internet exposure of sensitive port(s) on {addr}",
-                        detail=(
-                            f"Rule `{rule.source_address}` exposes `{', '.join(exposed)}` on `{addr}` "
-                            f"directly to the public internet (`{ips.format(limit=2)}`)."
-                        ),
-                        resource=rule.source_address or addr,
-                        remediation="Restrict ingress to specific private CIDRs, VPN/bastion CIDR, or a referenced Security Group.",
-                        metadata={"exposed_ports": exposed, "sg": addr},
-                    )
+            for port in SENSITIVE_PORTS:
+                if ports.intervals.contains(port):
+                    port_ips[port] = port_ips[port].union(ips) if port in port_ips else ips
+                    port_sources.setdefault(port, []).append(rule.source_address or addr)
+
+        exposed_ports: list[str] = []
+        exposed_ips = IPSet.empty()
+        sources: set[str] = set()
+        for port, union_ips in sorted(port_ips.items()):
+            pub_overlap = union_ips.intersect(IPSet.public_internet())
+            if not pub_overlap.is_empty():
+                exposed_ports.append(f"{port}/{SENSITIVE_PORTS[port]}")
+                exposed_ips = exposed_ips.union(union_ips)
+                sources.update(port_sources.get(port, []))
+
+        if exposed_ports:
+            src_label = ", ".join(sorted(sources)[:3])
+            findings.append(
+                Finding(
+                    code="SG_SENSITIVE_PUBLIC_EXPOSURE",
+                    severity=Severity.CRITICAL,
+                    title=f"Public internet exposure of sensitive port(s) on {addr}",
+                    detail=(
+                        f"Rule(s) `{src_label}` expose `{', '.join(exposed_ports)}` on `{addr}` "
+                        f"to public internet CIDR(s) (`{exposed_ips.format(limit=3)}`)."
+                    ),
+                    resource=sorted(sources)[0] if sources else addr,
+                    remediation="Restrict ingress to specific private CIDRs, VPN/bastion CIDR, or a referenced Security Group.",
+                    metadata={"exposed_ports": exposed_ports, "sg": addr},
                 )
+            )
 
     # 3. Transparently surface unresolved external SG references (never silently skip like Trivy #11992)
     for ext_ref in sorted(after.external_sg_refs):

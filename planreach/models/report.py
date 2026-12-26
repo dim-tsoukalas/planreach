@@ -15,6 +15,12 @@ class Severity(str, Enum):
     INFO = "info"
 
 
+class ReachabilityStatus(str, Enum):
+    REACHABLE = "reachable"
+    UNREACHABLE = "unreachable"
+    UNKNOWN = "unknown"
+
+
 SEVERITY_ORDER: dict[Severity, int] = {
     Severity.CRITICAL: 0,
     Severity.HIGH: 1,
@@ -75,12 +81,14 @@ class InvariantResult:
     passed: bool
     severity: Severity
     detail: str
+    status: str = "passed"  # "passed", "failed", or "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "assertion": self.assertion,
             "passed": self.passed,
+            "status": self.status,
             "severity": self.severity.value,
             "detail": self.detail,
         }
@@ -102,7 +110,7 @@ class PlanReachReport:
     @property
     def has_blocking_failures(self) -> bool:
         return any(
-            not r.passed and r.severity in (Severity.CRITICAL, Severity.HIGH)
+            (not r.passed) and (r.status == "unknown" or r.severity in (Severity.CRITICAL, Severity.HIGH))
             for r in self.invariant_results
         )
 

@@ -1,0 +1,41 @@
+version: 1
+invariants:
+  - name: "Production DB never reachable from Internet"
+    assert: unreachable
+    from: "internet"
+    to: "sg:prod-db"
+    protocol: tcp
+    ports: "5432"
+    severity: critical
+
+  - name: "ALB reaches app tier on 8080"
+    assert: reachable
+    from: "sg:prod-alb"
+    to: "sg:prod-app"
+    protocol: tcp
+    ports: "8080"
+    severity: critical
+
+  - name: "App tier reaches DB on 5432"
+    assert: reachable
+    from: "sg:prod-app"
+    to: "sg:prod-db"
+    protocol: tcp
+    ports: "5432"
+    severity: critical
+
+  - name: "Private subnet isolated from inbound Internet"
+    assert: unreachable
+    from: "internet"
+    to: "subnet:prod-private"
+    protocol: tcp
+    ports: "443"
+    severity: critical
+
+  - name: "No shadowed or contradictory NACL rules"
+    assert: no_shadowed_rules
+    severity: high
+
+  - name: "No stateless NACL return-port traps"
+    assert: no_stateless_traps
+    severity: high

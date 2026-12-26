@@ -166,12 +166,62 @@ def _strip_index(address: str) -> str:
     return address
 
 
-def _extract_config_refs(config_obj: dict[str, Any] | None) -> dict[str, dict[str, str]]:
-    """Extract {resource_address: {field_name: referenced_resource_address}} from plan.configuration.
+def _extract_config_info(
+    config_obj: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, list[str]]], dict[str, set[str]]]:
+    """Extract reference maps and declared HCL expression keys from `plan.configuration`.
 
-    Handles both root module and nested module_calls so `(known after apply)` IDs resolve cleanly.
+    Returns:
+      - `ref_map`: `{resource_address: {field_name: [referenced_resource_addresses...]}}`
+        (resolves root resources, nested `module_calls`, list references like `subnet_ids`,
+        and child-module output references like `module.network.vpc_id`).
+      - `declared_expr_keys`: `{resource_address: set_of_configured_expression_names}`
+        so omitted Optional+Computed AWS blocks (`ingress`, `egress`, `route`) are
+        distinguished from genuinely dynamic/unknown HCL expressions.
     """
-    ref_map: dict[str, dict[str, str]] = {}
+    ref_map: dict[str, dict[str, list[str]]] = {}
+    declared_expr_keys: dict[str, set[str]] = {}
+    module_outputs: dict[str, list[str]] = {}
+
+    def _resolve_raw_refs(refs: list[Any], prefix: str) -> list[str]:
+        targets: list[str] = []
+        for ref in refs:
+            if not isinstance(ref, str):
+                continue
+            parts = ref.split(".")
+            target: str | None = None
+            if len(parts) >= 2 and parts[0].startswith("aws_"):
+                target = f"{prefix}{parts[0]}.{parts[1]}" if prefix else f"{parts[0]}.{parts[1]}"
+            elif len(parts) >= 4 and parts[0] == "module" and parts[2].startswith("aws_"):
+                target = ".".join(parts[:4])
+            elif len(parts) == 3 and parts[0] == "module":
+                mod_out_key = f"{prefix}{ref}" if prefix else ref
+                for resolved_out in module_outputs.get(mod_out_key, []):
+                    if resolved_out not in targets:
+                        targets.append(resolved_out)
+                continue
+            if target and target not in targets:
+                targets.append(target)
+        return targets
+
+    def walk_outputs(mod: dict[str, Any] | None, prefix: str = "") -> None:
+        if not mod or not isinstance(mod, dict):
+            return
+        # Resolve nested child modules first so parent outputs can chain if needed
+        for call_name, call_obj in (mod.get("module_calls") or {}).items():
+            if isinstance(call_obj, dict) and isinstance(call_obj.get("module"), dict):
+                child_prefix = f"{prefix}module.{call_name}."
+                walk_outputs(call_obj["module"], prefix=child_prefix)
+                outputs = call_obj["module"].get("outputs") or {}
+                if isinstance(outputs, dict):
+                    for out_name, out_obj in outputs.items():
+                        if not isinstance(out_obj, dict):
+                            continue
+                        expr = out_obj.get("expression") or {}
+                        refs = expr.get("references") or [] if isinstance(expr, dict) else []
+                        resolved = _resolve_raw_refs(refs, child_prefix)
+                        if resolved:
+                            module_outputs[f"{child_prefix}{out_name}"] = resolved
 
     def walk_module(mod: dict[str, Any] | None, prefix: str = "") -> None:
         if not mod or not isinstance(mod, dict):
@@ -182,24 +232,16 @@ def _extract_config_refs(config_obj: dict[str, Any] | None) -> dict[str, dict[st
             addr = res.get("address", "")
             full_addr = f"{prefix}{addr}" if prefix and not addr.startswith("module.") else addr
             expressions = res.get("expressions") or {}
-            field_refs: dict[str, str] = {}
-            for field_name, expr in expressions.items():
+            if isinstance(expressions, dict):
+                declared_expr_keys[full_addr] = set(expressions.keys())
+            field_refs: dict[str, list[str]] = {}
+            for field_name, expr in (expressions.items() if isinstance(expressions, dict) else ()):
                 if not isinstance(expr, dict):
                     continue
                 refs = expr.get("references") or []
-                for ref in refs:
-                    if not isinstance(ref, str):
-                        continue
-                    # Pick resource-level reference (e.g., "aws_security_group.prod_app")
-                    parts = ref.split(".")
-                    if len(parts) >= 2 and parts[0].startswith("aws_"):
-                        target = f"{prefix}{parts[0]}.{parts[1]}" if prefix else f"{parts[0]}.{parts[1]}"
-                        field_refs[field_name] = target
-                        break
-                    if len(parts) >= 4 and parts[0] == "module" and parts[2].startswith("aws_"):
-                        target = ".".join(parts[:4])
-                        field_refs[field_name] = target
-                        break
+                resolved = _resolve_raw_refs(refs, prefix)
+                if resolved:
+                    field_refs[field_name] = resolved
             if field_refs:
                 ref_map[full_addr] = field_refs
 
@@ -208,22 +250,41 @@ def _extract_config_refs(config_obj: dict[str, Any] | None) -> dict[str, dict[st
                 walk_module(call_obj["module"], prefix=f"{prefix}module.{call_name}.")
 
     if config_obj and isinstance(config_obj, dict):
-        walk_module(config_obj.get("root_module"))
-    return ref_map
+        root_mod = config_obj.get("root_module")
+        walk_outputs(root_mod)
+        walk_module(root_mod)
+    return ref_map, declared_expr_keys
 
 
 def _resolve_field_ref(
     values: dict[str, Any],
     field_name: str,
     res_address: str,
-    config_refs: dict[str, dict[str, str]],
+    config_refs: dict[str, dict[str, list[str]]],
 ) -> str | None:
-    """Resolve a reference field from planned value or fallback to configuration expression reference."""
+    """Resolve a single reference field from planned value or fallback to configuration expression reference."""
     val = values.get(field_name)
     if isinstance(val, str) and val.strip():
         return val.strip()
     exact_refs = config_refs.get(res_address) or config_refs.get(_strip_index(res_address)) or {}
-    return exact_refs.get(field_name)
+    targets = exact_refs.get(field_name)
+    return targets[0] if targets else None
+
+
+def _resolve_field_refs_list(
+    values: dict[str, Any],
+    field_name: str,
+    res_address: str,
+    config_refs: dict[str, dict[str, list[str]]],
+) -> list[str]:
+    """Resolve a list reference field (e.g., `subnet_ids`) from planned values or configuration refs."""
+    val = values.get(field_name)
+    if isinstance(val, list):
+        concrete = [str(v).strip() for v in val if isinstance(v, str) and v.strip()]
+        if concrete:
+            return concrete
+    exact_refs = config_refs.get(res_address) or config_refs.get(_strip_index(res_address)) or {}
+    return list(exact_refs.get(field_name) or [])
 
 
 def _int_or_none(val: Any) -> int | None:
@@ -237,7 +298,7 @@ def _int_or_none(val: Any) -> int | None:
 
 def _build_snapshot_from_resources(
     resources: list[dict[str, Any]],
-    config_refs: dict[str, dict[str, str]],
+    config_refs: dict[str, dict[str, list[str]]],
     snapshot: NetworkSnapshot,
 ) -> None:
     """Populate `snapshot` in two passes: (1) primary entities, (2) standalone rules & associations."""
@@ -440,17 +501,17 @@ def _build_snapshot_from_resources(
             vpc_ref = _resolve_field_ref(values, "vpc_id", addr, config_refs)
             if not vpc_ref and is_default:
                 # `default_network_acl_id` often references `aws_vpc.<name>.default_network_acl_id`
-                cfg_default_ref = (
+                cfg_default_refs = (
                     config_refs.get(addr) or config_refs.get(_strip_index(addr)) or {}
-                ).get("default_network_acl_id")
-                if cfg_default_ref and ("aws_vpc." in cfg_default_ref):
-                    vpc_ref = cfg_default_ref
+                ).get("default_network_acl_id") or []
+                if cfg_default_refs and ("aws_vpc." in cfg_default_refs[0]):
+                    vpc_ref = cfg_default_refs[0]
             nacl = NetworkACL(
                 address=addr,
                 nacl_id=nacl_id,
                 vpc_ref=vpc_ref,
                 name=_extract_tag_name(values),
-                subnet_refs=[str(s) for s in (values.get("subnet_ids") or []) if s],
+                subnet_refs=_resolve_field_refs_list(values, "subnet_ids", addr, config_refs),
                 is_default=is_default,
             )
             for direction in ("ingress", "egress"):
@@ -759,19 +820,28 @@ def _namespace_resources(
 
 
 def _namespace_config_refs(
-    config_refs: dict[str, dict[str, str]],
+    config_refs: dict[str, dict[str, list[str]]],
     namespace: str,
-) -> dict[str, dict[str, str]]:
+) -> dict[str, dict[str, list[str]]]:
     if not namespace:
         return config_refs
-    out: dict[str, dict[str, str]] = {}
+    out: dict[str, dict[str, list[str]]] = {}
     for res_addr, fields in config_refs.items():
         ns_addr = f"{namespace}::{res_addr}"
         out[ns_addr] = {
-            fname: (f"{namespace}::{target}" if "::" not in target else target)
-            for fname, target in fields.items()
+            fname: [(f"{namespace}::{target}" if "::" not in target else target) for target in targets]
+            for fname, targets in fields.items()
         }
     return out
+
+
+def _namespace_declared_exprs(
+    declared_exprs: dict[str, set[str]],
+    namespace: str,
+) -> dict[str, set[str]]:
+    if not namespace:
+        return declared_exprs
+    return {f"{namespace}::{addr}": set(keys) for addr, keys in declared_exprs.items()}
 
 
 # Policy-relevant attributes in Terraform `change.after_unknown` that invalidate deterministic guarantees
@@ -858,13 +928,24 @@ def _apply_after_unknown(
     snapshot: NetworkSnapshot,
     after_resources: list[dict[str, Any]],
     after_unknown_map: dict[str, dict[str, Any]],
-    config_refs: dict[str, dict[str, str]],
+    config_refs: dict[str, dict[str, list[str]]],
+    declared_expr_keys: dict[str, set[str]] | None = None,
 ) -> None:
     """Propagate policy-relevant Terraform `after_unknown` flags onto modeled SGs, NACLs, and RouteTables."""
     # Map resource address -> resource dict for standalone rule lookups
     res_by_addr: dict[str, dict[str, Any]] = {
         str(r.get("address") or ""): r for r in after_resources if isinstance(r, dict)
     }
+    expr_keys_map = declared_expr_keys or {}
+
+    def _is_omitted_optional_computed(res_addr: str, key: str) -> bool:
+        """Return True if `plan.configuration` shows `key` was omitted in HCL (AWS Optional+Computed default)."""
+        declared = expr_keys_map.get(res_addr)
+        if declared is None:
+            declared = expr_keys_map.get(_strip_index(res_addr))
+        if declared is None:
+            return False
+        return key not in declared
 
     for addr, au in after_unknown_map.items():
         res = res_by_addr.get(addr)
@@ -877,18 +958,30 @@ def _apply_after_unknown(
             sg = snapshot.security_groups[canonical_addr]
             for key in _SG_UNKNOWN_KEYS:
                 if key in au and _has_unknown_value(au[key]):
+                    if _is_omitted_optional_computed(addr, key):
+                        continue
                     sg.unknown_fields.add(key)
 
         elif canonical_addr in snapshot.nacls:
             nacl = snapshot.nacls[canonical_addr]
             for key in _NACL_UNKNOWN_KEYS:
                 if key in au and _has_unknown_value(au[key]):
+                    if key in ("ingress", "egress") and _is_omitted_optional_computed(addr, key):
+                        continue
+                    if key == "subnet_ids":
+                        if _is_omitted_optional_computed(addr, key):
+                            continue
+                        # If `subnet_ids` was resolved via configuration refs into modeled subnets, it is known
+                        if nacl.subnet_refs and all(s in snapshot.subnets for s in nacl.subnet_refs):
+                            continue
                     nacl.unknown_fields.add(key)
 
         elif canonical_addr in snapshot.route_tables:
             rt = snapshot.route_tables[canonical_addr]
             for key in _RT_UNKNOWN_KEYS:
                 if key in au and _has_unknown_value(au[key]):
+                    if _is_omitted_optional_computed(addr, key):
+                        continue
                     rt.unknown_fields.add(key)
 
         else:
@@ -1257,7 +1350,8 @@ def parse_plan_dicts(
 
     merged_before_res: list[dict[str, Any]] = []
     merged_after_res: list[dict[str, Any]] = []
-    merged_refs: dict[str, dict[str, str]] = {}
+    merged_refs: dict[str, dict[str, list[str]]] = {}
+    merged_declared_exprs: dict[str, set[str]] = {}
     merged_after_unknown: dict[str, dict[str, Any]] = {}
 
     # Sort plan entries by namespace before building snapshots so merging is strictly order-independent
@@ -1266,7 +1360,9 @@ def parse_plan_dicts(
     )
 
     for ns, plan in indexed_entries:
-        config_refs = _namespace_config_refs(_extract_config_refs(plan.get("configuration")), ns)
+        raw_refs, raw_declared = _extract_config_info(plan.get("configuration"))
+        config_refs = _namespace_config_refs(raw_refs, ns)
+        declared_exprs = _namespace_declared_exprs(raw_declared, ns)
         rchanges = plan.get("resource_changes") or []
         all_changes.extend(rchanges)
         merged_after_unknown.update(_extract_after_unknown_map(rchanges, ns))
@@ -1287,10 +1383,13 @@ def parse_plan_dicts(
         merged_before_res.extend(_namespace_resources(before_res, ns))
         merged_after_res.extend(_namespace_resources(after_res, ns))
         merged_refs.update(config_refs)
+        merged_declared_exprs.update(declared_exprs)
 
     _build_snapshot_from_resources(merged_before_res, merged_refs, before_snap)
     _build_snapshot_from_resources(merged_after_res, merged_refs, after_snap)
-    _apply_after_unknown(after_snap, merged_after_res, merged_after_unknown, merged_refs)
+    _apply_after_unknown(
+        after_snap, merged_after_res, merged_after_unknown, merged_refs, merged_declared_exprs
+    )
 
     return ParsedPlanPair(
         before=before_snap,

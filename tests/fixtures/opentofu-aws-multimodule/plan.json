@@ -1,0 +1,2403 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.13.13",
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_security_group.alb",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "alb",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 1,
+          "values": {
+            "description": "Public ALB security group",
+            "name": "prod-alb",
+            "revoke_rules_on_delete": false,
+            "tags": null,
+            "timeouts": null
+          },
+          "sensitive_values": {
+            "egress": [],
+            "ingress": [],
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_security_group.app",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "app",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 1,
+          "values": {
+            "description": "Application tier security group",
+            "name": "prod-app",
+            "revoke_rules_on_delete": false,
+            "tags": null,
+            "timeouts": null
+          },
+          "sensitive_values": {
+            "egress": [],
+            "ingress": [],
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_security_group.db",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "db",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 1,
+          "values": {
+            "description": "Database tier security group",
+            "name": "prod-db",
+            "revoke_rules_on_delete": false,
+            "tags": null,
+            "timeouts": null
+          },
+          "sensitive_values": {
+            "egress": [],
+            "ingress": [],
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_egress_rule.alb_to_app",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_egress_rule",
+          "name": "alb_to_app",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 0,
+          "values": {
+            "cidr_ipv4": null,
+            "cidr_ipv6": null,
+            "description": null,
+            "from_port": 8080,
+            "ip_protocol": "tcp",
+            "prefix_list_id": null,
+            "tags": null,
+            "tags_all": {},
+            "to_port": 8080
+          },
+          "sensitive_values": {
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_egress_rule.app_to_db",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_egress_rule",
+          "name": "app_to_db",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 0,
+          "values": {
+            "cidr_ipv4": null,
+            "cidr_ipv6": null,
+            "description": null,
+            "from_port": 5432,
+            "ip_protocol": "tcp",
+            "prefix_list_id": null,
+            "tags": null,
+            "tags_all": {},
+            "to_port": 5432
+          },
+          "sensitive_values": {
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.alb_https_in",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "name": "alb_https_in",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 0,
+          "values": {
+            "cidr_ipv4": "0.0.0.0/0",
+            "cidr_ipv6": null,
+            "description": null,
+            "from_port": 443,
+            "ip_protocol": "tcp",
+            "prefix_list_id": null,
+            "referenced_security_group_id": null,
+            "tags": null,
+            "tags_all": {},
+            "to_port": 443
+          },
+          "sensitive_values": {
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.app_from_alb",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "name": "app_from_alb",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 0,
+          "values": {
+            "cidr_ipv4": null,
+            "cidr_ipv6": null,
+            "description": null,
+            "from_port": 8080,
+            "ip_protocol": "tcp",
+            "prefix_list_id": null,
+            "tags": null,
+            "tags_all": {},
+            "to_port": 8080
+          },
+          "sensitive_values": {
+            "tags_all": {}
+          }
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.db_from_app",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "name": "db_from_app",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "schema_version": 0,
+          "values": {
+            "cidr_ipv4": null,
+            "cidr_ipv6": null,
+            "description": null,
+            "from_port": 5432,
+            "ip_protocol": "tcp",
+            "prefix_list_id": null,
+            "tags": null,
+            "tags_all": {},
+            "to_port": 5432
+          },
+          "sensitive_values": {
+            "tags_all": {}
+          }
+        }
+      ],
+      "child_modules": [
+        {
+          "resources": [
+            {
+              "address": "module.network.aws_eip.nat",
+              "mode": "managed",
+              "type": "aws_eip",
+              "name": "nat",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "address": null,
+                "associate_with_private_ip": null,
+                "customer_owned_ipv4_pool": null,
+                "domain": "vpc",
+                "tags": null,
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_internet_gateway.igw",
+              "mode": "managed",
+              "type": "aws_internet_gateway",
+              "name": "igw",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "tags": null,
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_nat_gateway.nat",
+              "mode": "managed",
+              "type": "aws_nat_gateway",
+              "name": "nat",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "connectivity_type": "public",
+                "secondary_allocation_ids": null,
+                "tags": null,
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "secondary_private_ip_addresses": [],
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_network_acl.private",
+              "mode": "managed",
+              "type": "aws_network_acl",
+              "name": "private",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "tags": {
+                  "Name": "prod-private-nacl"
+                },
+                "tags_all": {
+                  "Name": "prod-private-nacl"
+                }
+              },
+              "sensitive_values": {
+                "egress": [],
+                "ingress": [],
+                "subnet_ids": [],
+                "tags": {},
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_network_acl.public",
+              "mode": "managed",
+              "type": "aws_network_acl",
+              "name": "public",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "tags": {
+                  "Name": "prod-public-nacl"
+                },
+                "tags_all": {
+                  "Name": "prod-public-nacl"
+                }
+              },
+              "sensitive_values": {
+                "egress": [],
+                "ingress": [],
+                "subnet_ids": [],
+                "tags": {},
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_network_acl_rule.private_in_allow_vpc",
+              "mode": "managed",
+              "type": "aws_network_acl_rule",
+              "name": "private_in_allow_vpc",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "cidr_block": "10.20.0.0/16",
+                "egress": false,
+                "from_port": null,
+                "icmp_code": null,
+                "icmp_type": null,
+                "ipv6_cidr_block": null,
+                "protocol": "-1",
+                "rule_action": "allow",
+                "rule_number": 100,
+                "to_port": null
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_network_acl_rule.private_in_deny_db_shadowed",
+              "mode": "managed",
+              "type": "aws_network_acl_rule",
+              "name": "private_in_deny_db_shadowed",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "cidr_block": "10.20.2.0/24",
+                "egress": false,
+                "from_port": 5432,
+                "icmp_code": null,
+                "icmp_type": null,
+                "ipv6_cidr_block": null,
+                "protocol": "tcp",
+                "rule_action": "deny",
+                "rule_number": 200,
+                "to_port": 5432
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_network_acl_rule.private_out_all",
+              "mode": "managed",
+              "type": "aws_network_acl_rule",
+              "name": "private_out_all",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "cidr_block": "10.20.0.0/16",
+                "egress": true,
+                "from_port": null,
+                "icmp_code": null,
+                "icmp_type": null,
+                "ipv6_cidr_block": null,
+                "protocol": "-1",
+                "rule_action": "allow",
+                "rule_number": 100,
+                "to_port": null
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_network_acl_rule.public_in_443",
+              "mode": "managed",
+              "type": "aws_network_acl_rule",
+              "name": "public_in_443",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "cidr_block": "0.0.0.0/0",
+                "egress": false,
+                "from_port": 443,
+                "icmp_code": null,
+                "icmp_type": null,
+                "ipv6_cidr_block": null,
+                "protocol": "tcp",
+                "rule_action": "allow",
+                "rule_number": 100,
+                "to_port": 443
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_network_acl_rule.public_out_443_missing_ephemeral",
+              "mode": "managed",
+              "type": "aws_network_acl_rule",
+              "name": "public_out_443_missing_ephemeral",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "cidr_block": "0.0.0.0/0",
+                "egress": true,
+                "from_port": 443,
+                "icmp_code": null,
+                "icmp_type": null,
+                "ipv6_cidr_block": null,
+                "protocol": "tcp",
+                "rule_action": "allow",
+                "rule_number": 100,
+                "to_port": 443
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_route.private_nat",
+              "mode": "managed",
+              "type": "aws_route",
+              "name": "private_nat",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "carrier_gateway_id": null,
+                "core_network_arn": null,
+                "destination_cidr_block": "0.0.0.0/0",
+                "destination_ipv6_cidr_block": null,
+                "destination_prefix_list_id": null,
+                "egress_only_gateway_id": null,
+                "gateway_id": null,
+                "local_gateway_id": null,
+                "timeouts": null,
+                "transit_gateway_id": null,
+                "vpc_endpoint_id": null,
+                "vpc_peering_connection_id": null
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_route.public_igw",
+              "mode": "managed",
+              "type": "aws_route",
+              "name": "public_igw",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "carrier_gateway_id": null,
+                "core_network_arn": null,
+                "destination_cidr_block": "0.0.0.0/0",
+                "destination_ipv6_cidr_block": null,
+                "destination_prefix_list_id": null,
+                "egress_only_gateway_id": null,
+                "local_gateway_id": null,
+                "nat_gateway_id": null,
+                "timeouts": null,
+                "transit_gateway_id": null,
+                "vpc_endpoint_id": null,
+                "vpc_peering_connection_id": null
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_route_table.private",
+              "mode": "managed",
+              "type": "aws_route_table",
+              "name": "private",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "tags": null,
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "propagating_vgws": [],
+                "route": [],
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_route_table.public",
+              "mode": "managed",
+              "type": "aws_route_table",
+              "name": "public",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "tags": null,
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "propagating_vgws": [],
+                "route": [],
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_route_table_association.private",
+              "mode": "managed",
+              "type": "aws_route_table_association",
+              "name": "private",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "gateway_id": null,
+                "timeouts": null
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_route_table_association.public",
+              "mode": "managed",
+              "type": "aws_route_table_association",
+              "name": "public",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "gateway_id": null,
+                "timeouts": null
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.network.aws_subnet.private",
+              "mode": "managed",
+              "type": "aws_subnet",
+              "name": "private",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 1,
+              "values": {
+                "assign_ipv6_address_on_creation": false,
+                "cidr_block": "10.20.2.0/24",
+                "customer_owned_ipv4_pool": null,
+                "enable_dns64": false,
+                "enable_lni_at_device_index": null,
+                "enable_resource_name_dns_a_record_on_launch": false,
+                "enable_resource_name_dns_aaaa_record_on_launch": false,
+                "ipv6_cidr_block": null,
+                "ipv6_native": false,
+                "map_customer_owned_ip_on_launch": null,
+                "map_public_ip_on_launch": false,
+                "outpost_arn": null,
+                "tags": {
+                  "Name": "prod-private"
+                },
+                "tags_all": {
+                  "Name": "prod-private"
+                },
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "tags": {},
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_subnet.public",
+              "mode": "managed",
+              "type": "aws_subnet",
+              "name": "public",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 1,
+              "values": {
+                "assign_ipv6_address_on_creation": false,
+                "cidr_block": "10.20.1.0/24",
+                "customer_owned_ipv4_pool": null,
+                "enable_dns64": false,
+                "enable_lni_at_device_index": null,
+                "enable_resource_name_dns_a_record_on_launch": false,
+                "enable_resource_name_dns_aaaa_record_on_launch": false,
+                "ipv6_cidr_block": null,
+                "ipv6_native": false,
+                "map_customer_owned_ip_on_launch": null,
+                "map_public_ip_on_launch": false,
+                "outpost_arn": null,
+                "tags": {
+                  "Name": "prod-public"
+                },
+                "tags_all": {
+                  "Name": "prod-public"
+                },
+                "timeouts": null
+              },
+              "sensitive_values": {
+                "tags": {},
+                "tags_all": {}
+              }
+            },
+            {
+              "address": "module.network.aws_vpc.main",
+              "mode": "managed",
+              "type": "aws_vpc",
+              "name": "main",
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 1,
+              "values": {
+                "assign_generated_ipv6_cidr_block": null,
+                "cidr_block": "10.20.0.0/16",
+                "enable_dns_support": true,
+                "instance_tenancy": "default",
+                "ipv4_ipam_pool_id": null,
+                "ipv4_netmask_length": null,
+                "ipv6_ipam_pool_id": null,
+                "ipv6_netmask_length": null,
+                "tags": {
+                  "Name": "prod-vpc"
+                },
+                "tags_all": {
+                  "Name": "prod-vpc"
+                }
+              },
+              "sensitive_values": {
+                "tags": {},
+                "tags_all": {}
+              }
+            }
+          ],
+          "address": "module.network"
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "aws_security_group.alb",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "alb",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "description": "Public ALB security group",
+          "name": "prod-alb",
+          "revoke_rules_on_delete": false,
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "egress": true,
+          "id": true,
+          "ingress": true,
+          "name_prefix": true,
+          "owner_id": true,
+          "tags_all": true,
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "egress": [],
+          "ingress": [],
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_security_group.app",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "app",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "description": "Application tier security group",
+          "name": "prod-app",
+          "revoke_rules_on_delete": false,
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "egress": true,
+          "id": true,
+          "ingress": true,
+          "name_prefix": true,
+          "owner_id": true,
+          "tags_all": true,
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "egress": [],
+          "ingress": [],
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_security_group.db",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "db",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "description": "Database tier security group",
+          "name": "prod-db",
+          "revoke_rules_on_delete": false,
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "egress": true,
+          "id": true,
+          "ingress": true,
+          "name_prefix": true,
+          "owner_id": true,
+          "tags_all": true,
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "egress": [],
+          "ingress": [],
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_egress_rule.alb_to_app",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_egress_rule",
+      "name": "alb_to_app",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_ipv4": null,
+          "cidr_ipv6": null,
+          "description": null,
+          "from_port": 8080,
+          "ip_protocol": "tcp",
+          "prefix_list_id": null,
+          "tags": null,
+          "tags_all": {},
+          "to_port": 8080
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "referenced_security_group_id": true,
+          "security_group_id": true,
+          "security_group_rule_id": true,
+          "tags_all": {}
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_egress_rule.app_to_db",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_egress_rule",
+      "name": "app_to_db",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_ipv4": null,
+          "cidr_ipv6": null,
+          "description": null,
+          "from_port": 5432,
+          "ip_protocol": "tcp",
+          "prefix_list_id": null,
+          "tags": null,
+          "tags_all": {},
+          "to_port": 5432
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "referenced_security_group_id": true,
+          "security_group_id": true,
+          "security_group_rule_id": true,
+          "tags_all": {}
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.alb_https_in",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "alb_https_in",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_ipv4": "0.0.0.0/0",
+          "cidr_ipv6": null,
+          "description": null,
+          "from_port": 443,
+          "ip_protocol": "tcp",
+          "prefix_list_id": null,
+          "referenced_security_group_id": null,
+          "tags": null,
+          "tags_all": {},
+          "to_port": 443
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "security_group_id": true,
+          "security_group_rule_id": true,
+          "tags_all": {}
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.app_from_alb",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "app_from_alb",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_ipv4": null,
+          "cidr_ipv6": null,
+          "description": null,
+          "from_port": 8080,
+          "ip_protocol": "tcp",
+          "prefix_list_id": null,
+          "tags": null,
+          "tags_all": {},
+          "to_port": 8080
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "referenced_security_group_id": true,
+          "security_group_id": true,
+          "security_group_rule_id": true,
+          "tags_all": {}
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.db_from_app",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "db_from_app",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_ipv4": null,
+          "cidr_ipv6": null,
+          "description": null,
+          "from_port": 5432,
+          "ip_protocol": "tcp",
+          "prefix_list_id": null,
+          "tags": null,
+          "tags_all": {},
+          "to_port": 5432
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "referenced_security_group_id": true,
+          "security_group_id": true,
+          "security_group_rule_id": true,
+          "tags_all": {}
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_eip.nat",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_eip",
+      "name": "nat",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "address": null,
+          "associate_with_private_ip": null,
+          "customer_owned_ipv4_pool": null,
+          "domain": "vpc",
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "allocation_id": true,
+          "arn": true,
+          "association_id": true,
+          "carrier_ip": true,
+          "customer_owned_ip": true,
+          "id": true,
+          "instance": true,
+          "ipam_pool_id": true,
+          "network_border_group": true,
+          "network_interface": true,
+          "private_dns": true,
+          "private_ip": true,
+          "ptr_record": true,
+          "public_dns": true,
+          "public_ip": true,
+          "public_ipv4_pool": true,
+          "tags_all": true,
+          "vpc": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_internet_gateway.igw",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_internet_gateway",
+      "name": "igw",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "owner_id": true,
+          "tags_all": true,
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_nat_gateway.nat",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_nat_gateway",
+      "name": "nat",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "connectivity_type": "public",
+          "secondary_allocation_ids": null,
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "allocation_id": true,
+          "association_id": true,
+          "id": true,
+          "network_interface_id": true,
+          "private_ip": true,
+          "public_ip": true,
+          "secondary_private_ip_address_count": true,
+          "secondary_private_ip_addresses": true,
+          "subnet_id": true,
+          "tags_all": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "secondary_private_ip_addresses": [],
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl.private",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl",
+      "name": "private",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "tags": {
+            "Name": "prod-private-nacl"
+          },
+          "tags_all": {
+            "Name": "prod-private-nacl"
+          }
+        },
+        "after_unknown": {
+          "arn": true,
+          "egress": true,
+          "id": true,
+          "ingress": true,
+          "owner_id": true,
+          "subnet_ids": true,
+          "tags": {},
+          "tags_all": {},
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "egress": [],
+          "ingress": [],
+          "subnet_ids": [],
+          "tags": {},
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl.public",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl",
+      "name": "public",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "tags": {
+            "Name": "prod-public-nacl"
+          },
+          "tags_all": {
+            "Name": "prod-public-nacl"
+          }
+        },
+        "after_unknown": {
+          "arn": true,
+          "egress": true,
+          "id": true,
+          "ingress": true,
+          "owner_id": true,
+          "subnet_ids": true,
+          "tags": {},
+          "tags_all": {},
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "egress": [],
+          "ingress": [],
+          "subnet_ids": [],
+          "tags": {},
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl_rule.private_in_allow_vpc",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl_rule",
+      "name": "private_in_allow_vpc",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_block": "10.20.0.0/16",
+          "egress": false,
+          "from_port": null,
+          "icmp_code": null,
+          "icmp_type": null,
+          "ipv6_cidr_block": null,
+          "protocol": "-1",
+          "rule_action": "allow",
+          "rule_number": 100,
+          "to_port": null
+        },
+        "after_unknown": {
+          "id": true,
+          "network_acl_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl_rule.private_in_deny_db_shadowed",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl_rule",
+      "name": "private_in_deny_db_shadowed",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_block": "10.20.2.0/24",
+          "egress": false,
+          "from_port": 5432,
+          "icmp_code": null,
+          "icmp_type": null,
+          "ipv6_cidr_block": null,
+          "protocol": "tcp",
+          "rule_action": "deny",
+          "rule_number": 200,
+          "to_port": 5432
+        },
+        "after_unknown": {
+          "id": true,
+          "network_acl_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl_rule.private_out_all",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl_rule",
+      "name": "private_out_all",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_block": "10.20.0.0/16",
+          "egress": true,
+          "from_port": null,
+          "icmp_code": null,
+          "icmp_type": null,
+          "ipv6_cidr_block": null,
+          "protocol": "-1",
+          "rule_action": "allow",
+          "rule_number": 100,
+          "to_port": null
+        },
+        "after_unknown": {
+          "id": true,
+          "network_acl_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl_rule.public_in_443",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl_rule",
+      "name": "public_in_443",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_block": "0.0.0.0/0",
+          "egress": false,
+          "from_port": 443,
+          "icmp_code": null,
+          "icmp_type": null,
+          "ipv6_cidr_block": null,
+          "protocol": "tcp",
+          "rule_action": "allow",
+          "rule_number": 100,
+          "to_port": 443
+        },
+        "after_unknown": {
+          "id": true,
+          "network_acl_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_network_acl_rule.public_out_443_missing_ephemeral",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_network_acl_rule",
+      "name": "public_out_443_missing_ephemeral",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "cidr_block": "0.0.0.0/0",
+          "egress": true,
+          "from_port": 443,
+          "icmp_code": null,
+          "icmp_type": null,
+          "ipv6_cidr_block": null,
+          "protocol": "tcp",
+          "rule_action": "allow",
+          "rule_number": 100,
+          "to_port": 443
+        },
+        "after_unknown": {
+          "id": true,
+          "network_acl_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_route.private_nat",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_route",
+      "name": "private_nat",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "carrier_gateway_id": null,
+          "core_network_arn": null,
+          "destination_cidr_block": "0.0.0.0/0",
+          "destination_ipv6_cidr_block": null,
+          "destination_prefix_list_id": null,
+          "egress_only_gateway_id": null,
+          "gateway_id": null,
+          "local_gateway_id": null,
+          "timeouts": null,
+          "transit_gateway_id": null,
+          "vpc_endpoint_id": null,
+          "vpc_peering_connection_id": null
+        },
+        "after_unknown": {
+          "id": true,
+          "instance_id": true,
+          "instance_owner_id": true,
+          "nat_gateway_id": true,
+          "network_interface_id": true,
+          "origin": true,
+          "route_table_id": true,
+          "state": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_route.public_igw",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_route",
+      "name": "public_igw",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "carrier_gateway_id": null,
+          "core_network_arn": null,
+          "destination_cidr_block": "0.0.0.0/0",
+          "destination_ipv6_cidr_block": null,
+          "destination_prefix_list_id": null,
+          "egress_only_gateway_id": null,
+          "local_gateway_id": null,
+          "nat_gateway_id": null,
+          "timeouts": null,
+          "transit_gateway_id": null,
+          "vpc_endpoint_id": null,
+          "vpc_peering_connection_id": null
+        },
+        "after_unknown": {
+          "gateway_id": true,
+          "id": true,
+          "instance_id": true,
+          "instance_owner_id": true,
+          "network_interface_id": true,
+          "origin": true,
+          "route_table_id": true,
+          "state": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_route_table.private",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_route_table",
+      "name": "private",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "owner_id": true,
+          "propagating_vgws": true,
+          "route": true,
+          "tags_all": true,
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "propagating_vgws": [],
+          "route": [],
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_route_table.public",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_route_table",
+      "name": "public",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "tags": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "owner_id": true,
+          "propagating_vgws": true,
+          "route": true,
+          "tags_all": true,
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "propagating_vgws": [],
+          "route": [],
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_route_table_association.private",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_route_table_association",
+      "name": "private",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "gateway_id": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "id": true,
+          "route_table_id": true,
+          "subnet_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_route_table_association.public",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_route_table_association",
+      "name": "public",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "gateway_id": null,
+          "timeouts": null
+        },
+        "after_unknown": {
+          "id": true,
+          "route_table_id": true,
+          "subnet_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.network.aws_subnet.private",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_subnet",
+      "name": "private",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "assign_ipv6_address_on_creation": false,
+          "cidr_block": "10.20.2.0/24",
+          "customer_owned_ipv4_pool": null,
+          "enable_dns64": false,
+          "enable_lni_at_device_index": null,
+          "enable_resource_name_dns_a_record_on_launch": false,
+          "enable_resource_name_dns_aaaa_record_on_launch": false,
+          "ipv6_cidr_block": null,
+          "ipv6_native": false,
+          "map_customer_owned_ip_on_launch": null,
+          "map_public_ip_on_launch": false,
+          "outpost_arn": null,
+          "tags": {
+            "Name": "prod-private"
+          },
+          "tags_all": {
+            "Name": "prod-private"
+          },
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "availability_zone": true,
+          "availability_zone_id": true,
+          "id": true,
+          "ipv6_cidr_block_association_id": true,
+          "owner_id": true,
+          "private_dns_hostname_type_on_launch": true,
+          "tags": {},
+          "tags_all": {},
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags": {},
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_subnet.public",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_subnet",
+      "name": "public",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "assign_ipv6_address_on_creation": false,
+          "cidr_block": "10.20.1.0/24",
+          "customer_owned_ipv4_pool": null,
+          "enable_dns64": false,
+          "enable_lni_at_device_index": null,
+          "enable_resource_name_dns_a_record_on_launch": false,
+          "enable_resource_name_dns_aaaa_record_on_launch": false,
+          "ipv6_cidr_block": null,
+          "ipv6_native": false,
+          "map_customer_owned_ip_on_launch": null,
+          "map_public_ip_on_launch": false,
+          "outpost_arn": null,
+          "tags": {
+            "Name": "prod-public"
+          },
+          "tags_all": {
+            "Name": "prod-public"
+          },
+          "timeouts": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "availability_zone": true,
+          "availability_zone_id": true,
+          "id": true,
+          "ipv6_cidr_block_association_id": true,
+          "owner_id": true,
+          "private_dns_hostname_type_on_launch": true,
+          "tags": {},
+          "tags_all": {},
+          "vpc_id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags": {},
+          "tags_all": {}
+        }
+      }
+    },
+    {
+      "address": "module.network.aws_vpc.main",
+      "module_address": "module.network",
+      "mode": "managed",
+      "type": "aws_vpc",
+      "name": "main",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "assign_generated_ipv6_cidr_block": null,
+          "cidr_block": "10.20.0.0/16",
+          "enable_dns_support": true,
+          "instance_tenancy": "default",
+          "ipv4_ipam_pool_id": null,
+          "ipv4_netmask_length": null,
+          "ipv6_ipam_pool_id": null,
+          "ipv6_netmask_length": null,
+          "tags": {
+            "Name": "prod-vpc"
+          },
+          "tags_all": {
+            "Name": "prod-vpc"
+          }
+        },
+        "after_unknown": {
+          "arn": true,
+          "default_network_acl_id": true,
+          "default_route_table_id": true,
+          "default_security_group_id": true,
+          "dhcp_options_id": true,
+          "enable_dns_hostnames": true,
+          "enable_network_address_usage_metrics": true,
+          "id": true,
+          "ipv6_association_id": true,
+          "ipv6_cidr_block": true,
+          "ipv6_cidr_block_network_border_group": true,
+          "main_route_table_id": true,
+          "owner_id": true,
+          "tags": {},
+          "tags_all": {}
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "tags": {},
+          "tags_all": {}
+        }
+      }
+    }
+  ],
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "full_name": "registry.opentofu.org/hashicorp/aws",
+        "version_constraint": "~> 5.80",
+        "expressions": {
+          "region": {
+            "constant_value": "us-east-1"
+          },
+          "skip_credentials_validation": {
+            "constant_value": true
+          },
+          "skip_metadata_api_check": {
+            "constant_value": true
+          },
+          "skip_requesting_account_id": {
+            "constant_value": true
+          }
+        }
+      }
+    },
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_security_group.alb",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "alb",
+          "provider_config_key": "aws",
+          "expressions": {
+            "description": {
+              "constant_value": "Public ALB security group"
+            },
+            "name": {
+              "constant_value": "prod-alb"
+            },
+            "vpc_id": {
+              "references": [
+                "module.network.vpc_id",
+                "module.network"
+              ]
+            }
+          },
+          "schema_version": 1
+        },
+        {
+          "address": "aws_security_group.app",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "app",
+          "provider_config_key": "aws",
+          "expressions": {
+            "description": {
+              "constant_value": "Application tier security group"
+            },
+            "name": {
+              "constant_value": "prod-app"
+            },
+            "vpc_id": {
+              "references": [
+                "module.network.vpc_id",
+                "module.network"
+              ]
+            }
+          },
+          "schema_version": 1
+        },
+        {
+          "address": "aws_security_group.db",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "db",
+          "provider_config_key": "aws",
+          "expressions": {
+            "description": {
+              "constant_value": "Database tier security group"
+            },
+            "name": {
+              "constant_value": "prod-db"
+            },
+            "vpc_id": {
+              "references": [
+                "module.network.vpc_id",
+                "module.network"
+              ]
+            }
+          },
+          "schema_version": 1
+        },
+        {
+          "address": "aws_vpc_security_group_egress_rule.alb_to_app",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_egress_rule",
+          "name": "alb_to_app",
+          "provider_config_key": "aws",
+          "expressions": {
+            "from_port": {
+              "constant_value": 8080
+            },
+            "ip_protocol": {
+              "constant_value": "tcp"
+            },
+            "referenced_security_group_id": {
+              "references": [
+                "aws_security_group.app.id",
+                "aws_security_group.app"
+              ]
+            },
+            "security_group_id": {
+              "references": [
+                "aws_security_group.alb.id",
+                "aws_security_group.alb"
+              ]
+            },
+            "to_port": {
+              "constant_value": 8080
+            }
+          },
+          "schema_version": 0
+        },
+        {
+          "address": "aws_vpc_security_group_egress_rule.app_to_db",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_egress_rule",
+          "name": "app_to_db",
+          "provider_config_key": "aws",
+          "expressions": {
+            "from_port": {
+              "constant_value": 5432
+            },
+            "ip_protocol": {
+              "constant_value": "tcp"
+            },
+            "referenced_security_group_id": {
+              "references": [
+                "aws_security_group.db.id",
+                "aws_security_group.db"
+              ]
+            },
+            "security_group_id": {
+              "references": [
+                "aws_security_group.app.id",
+                "aws_security_group.app"
+              ]
+            },
+            "to_port": {
+              "constant_value": 5432
+            }
+          },
+          "schema_version": 0
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.alb_https_in",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "name": "alb_https_in",
+          "provider_config_key": "aws",
+          "expressions": {
+            "cidr_ipv4": {
+              "constant_value": "0.0.0.0/0"
+            },
+            "from_port": {
+              "constant_value": 443
+            },
+            "ip_protocol": {
+              "constant_value": "tcp"
+            },
+            "security_group_id": {
+              "references": [
+                "aws_security_group.alb.id",
+                "aws_security_group.alb"
+              ]
+            },
+            "to_port": {
+              "constant_value": 443
+            }
+          },
+          "schema_version": 0
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.app_from_alb",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "name": "app_from_alb",
+          "provider_config_key": "aws",
+          "expressions": {
+            "from_port": {
+              "constant_value": 8080
+            },
+            "ip_protocol": {
+              "constant_value": "tcp"
+            },
+            "referenced_security_group_id": {
+              "references": [
+                "aws_security_group.alb.id",
+                "aws_security_group.alb"
+              ]
+            },
+            "security_group_id": {
+              "references": [
+                "aws_security_group.app.id",
+                "aws_security_group.app"
+              ]
+            },
+            "to_port": {
+              "constant_value": 8080
+            }
+          },
+          "schema_version": 0
+        },
+        {
+          "address": "aws_vpc_security_group_ingress_rule.db_from_app",
+          "mode": "managed",
+          "type": "aws_vpc_security_group_ingress_rule",
+          "name": "db_from_app",
+          "provider_config_key": "aws",
+          "expressions": {
+            "from_port": {
+              "constant_value": 5432
+            },
+            "ip_protocol": {
+              "constant_value": "tcp"
+            },
+            "referenced_security_group_id": {
+              "references": [
+                "aws_security_group.app.id",
+                "aws_security_group.app"
+              ]
+            },
+            "security_group_id": {
+              "references": [
+                "aws_security_group.db.id",
+                "aws_security_group.db"
+              ]
+            },
+            "to_port": {
+              "constant_value": 5432
+            }
+          },
+          "schema_version": 0
+        }
+      ],
+      "module_calls": {
+        "network": {
+          "source": "./modules/vpc_network",
+          "module": {
+            "outputs": {
+              "vpc_id": {
+                "expression": {
+                  "references": [
+                    "aws_vpc.main.id",
+                    "aws_vpc.main"
+                  ]
+                }
+              }
+            },
+            "resources": [
+              {
+                "address": "aws_eip.nat",
+                "mode": "managed",
+                "type": "aws_eip",
+                "name": "nat",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "domain": {
+                    "constant_value": "vpc"
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_internet_gateway.igw",
+                "mode": "managed",
+                "type": "aws_internet_gateway",
+                "name": "igw",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_nat_gateway.nat",
+                "mode": "managed",
+                "type": "aws_nat_gateway",
+                "name": "nat",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "allocation_id": {
+                    "references": [
+                      "aws_eip.nat.id",
+                      "aws_eip.nat"
+                    ]
+                  },
+                  "subnet_id": {
+                    "references": [
+                      "aws_subnet.public.id",
+                      "aws_subnet.public"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl.private",
+                "mode": "managed",
+                "type": "aws_network_acl",
+                "name": "private",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "subnet_ids": {
+                    "references": [
+                      "aws_subnet.private.id",
+                      "aws_subnet.private"
+                    ]
+                  },
+                  "tags": {
+                    "constant_value": {
+                      "Name": "prod-private-nacl"
+                    }
+                  },
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl.public",
+                "mode": "managed",
+                "type": "aws_network_acl",
+                "name": "public",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "subnet_ids": {
+                    "references": [
+                      "aws_subnet.public.id",
+                      "aws_subnet.public"
+                    ]
+                  },
+                  "tags": {
+                    "constant_value": {
+                      "Name": "prod-public-nacl"
+                    }
+                  },
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl_rule.private_in_allow_vpc",
+                "mode": "managed",
+                "type": "aws_network_acl_rule",
+                "name": "private_in_allow_vpc",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "10.20.0.0/16"
+                  },
+                  "egress": {
+                    "constant_value": false
+                  },
+                  "network_acl_id": {
+                    "references": [
+                      "aws_network_acl.private.id",
+                      "aws_network_acl.private"
+                    ]
+                  },
+                  "protocol": {
+                    "constant_value": "-1"
+                  },
+                  "rule_action": {
+                    "constant_value": "allow"
+                  },
+                  "rule_number": {
+                    "constant_value": 100
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl_rule.private_in_deny_db_shadowed",
+                "mode": "managed",
+                "type": "aws_network_acl_rule",
+                "name": "private_in_deny_db_shadowed",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "10.20.2.0/24"
+                  },
+                  "egress": {
+                    "constant_value": false
+                  },
+                  "from_port": {
+                    "constant_value": 5432
+                  },
+                  "network_acl_id": {
+                    "references": [
+                      "aws_network_acl.private.id",
+                      "aws_network_acl.private"
+                    ]
+                  },
+                  "protocol": {
+                    "constant_value": "tcp"
+                  },
+                  "rule_action": {
+                    "constant_value": "deny"
+                  },
+                  "rule_number": {
+                    "constant_value": 200
+                  },
+                  "to_port": {
+                    "constant_value": 5432
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl_rule.private_out_all",
+                "mode": "managed",
+                "type": "aws_network_acl_rule",
+                "name": "private_out_all",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "10.20.0.0/16"
+                  },
+                  "egress": {
+                    "constant_value": true
+                  },
+                  "network_acl_id": {
+                    "references": [
+                      "aws_network_acl.private.id",
+                      "aws_network_acl.private"
+                    ]
+                  },
+                  "protocol": {
+                    "constant_value": "-1"
+                  },
+                  "rule_action": {
+                    "constant_value": "allow"
+                  },
+                  "rule_number": {
+                    "constant_value": 100
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl_rule.public_in_443",
+                "mode": "managed",
+                "type": "aws_network_acl_rule",
+                "name": "public_in_443",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "0.0.0.0/0"
+                  },
+                  "egress": {
+                    "constant_value": false
+                  },
+                  "from_port": {
+                    "constant_value": 443
+                  },
+                  "network_acl_id": {
+                    "references": [
+                      "aws_network_acl.public.id",
+                      "aws_network_acl.public"
+                    ]
+                  },
+                  "protocol": {
+                    "constant_value": "tcp"
+                  },
+                  "rule_action": {
+                    "constant_value": "allow"
+                  },
+                  "rule_number": {
+                    "constant_value": 100
+                  },
+                  "to_port": {
+                    "constant_value": 443
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_network_acl_rule.public_out_443_missing_ephemeral",
+                "mode": "managed",
+                "type": "aws_network_acl_rule",
+                "name": "public_out_443_missing_ephemeral",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "0.0.0.0/0"
+                  },
+                  "egress": {
+                    "constant_value": true
+                  },
+                  "from_port": {
+                    "constant_value": 443
+                  },
+                  "network_acl_id": {
+                    "references": [
+                      "aws_network_acl.public.id",
+                      "aws_network_acl.public"
+                    ]
+                  },
+                  "protocol": {
+                    "constant_value": "tcp"
+                  },
+                  "rule_action": {
+                    "constant_value": "allow"
+                  },
+                  "rule_number": {
+                    "constant_value": 100
+                  },
+                  "to_port": {
+                    "constant_value": 443
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_route.private_nat",
+                "mode": "managed",
+                "type": "aws_route",
+                "name": "private_nat",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "destination_cidr_block": {
+                    "constant_value": "0.0.0.0/0"
+                  },
+                  "nat_gateway_id": {
+                    "references": [
+                      "aws_nat_gateway.nat.id",
+                      "aws_nat_gateway.nat"
+                    ]
+                  },
+                  "route_table_id": {
+                    "references": [
+                      "aws_route_table.private.id",
+                      "aws_route_table.private"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_route.public_igw",
+                "mode": "managed",
+                "type": "aws_route",
+                "name": "public_igw",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "destination_cidr_block": {
+                    "constant_value": "0.0.0.0/0"
+                  },
+                  "gateway_id": {
+                    "references": [
+                      "aws_internet_gateway.igw.id",
+                      "aws_internet_gateway.igw"
+                    ]
+                  },
+                  "route_table_id": {
+                    "references": [
+                      "aws_route_table.public.id",
+                      "aws_route_table.public"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_route_table.private",
+                "mode": "managed",
+                "type": "aws_route_table",
+                "name": "private",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_route_table.public",
+                "mode": "managed",
+                "type": "aws_route_table",
+                "name": "public",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_route_table_association.private",
+                "mode": "managed",
+                "type": "aws_route_table_association",
+                "name": "private",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "route_table_id": {
+                    "references": [
+                      "aws_route_table.private.id",
+                      "aws_route_table.private"
+                    ]
+                  },
+                  "subnet_id": {
+                    "references": [
+                      "aws_subnet.private.id",
+                      "aws_subnet.private"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_route_table_association.public",
+                "mode": "managed",
+                "type": "aws_route_table_association",
+                "name": "public",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "route_table_id": {
+                    "references": [
+                      "aws_route_table.public.id",
+                      "aws_route_table.public"
+                    ]
+                  },
+                  "subnet_id": {
+                    "references": [
+                      "aws_subnet.public.id",
+                      "aws_subnet.public"
+                    ]
+                  }
+                },
+                "schema_version": 0
+              },
+              {
+                "address": "aws_subnet.private",
+                "mode": "managed",
+                "type": "aws_subnet",
+                "name": "private",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "10.20.2.0/24"
+                  },
+                  "tags": {
+                    "constant_value": {
+                      "Name": "prod-private"
+                    }
+                  },
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 1
+              },
+              {
+                "address": "aws_subnet.public",
+                "mode": "managed",
+                "type": "aws_subnet",
+                "name": "public",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "10.20.1.0/24"
+                  },
+                  "tags": {
+                    "constant_value": {
+                      "Name": "prod-public"
+                    }
+                  },
+                  "vpc_id": {
+                    "references": [
+                      "aws_vpc.main.id",
+                      "aws_vpc.main"
+                    ]
+                  }
+                },
+                "schema_version": 1
+              },
+              {
+                "address": "aws_vpc.main",
+                "mode": "managed",
+                "type": "aws_vpc",
+                "name": "main",
+                "provider_config_key": "aws",
+                "expressions": {
+                  "cidr_block": {
+                    "constant_value": "10.20.0.0/16"
+                  },
+                  "tags": {
+                    "constant_value": {
+                      "Name": "prod-vpc"
+                    }
+                  }
+                },
+                "schema_version": 1
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "relevant_attributes": [
+    {
+      "resource": "aws_security_group.alb",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "aws_security_group.app",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "aws_security_group.db",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_eip.nat",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_internet_gateway.igw",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_nat_gateway.nat",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_network_acl.private",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_network_acl.public",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_route_table.private",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_route_table.public",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_subnet.private",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_subnet.public",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "module.network.aws_vpc.main",
+      "attribute": [
+        "id"
+      ]
+    }
+  ],
+  "timestamp": "2026-12-26T11:00:40Z",
+  "errored": false
+}

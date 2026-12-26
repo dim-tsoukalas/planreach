@@ -466,7 +466,22 @@ def _check_subnet_to_subnet(
         in_eff = in_query
 
     # Intersect surviving (protocol, port) sets across BOTH source egress and destination ingress
-    # so R(A, B, P1 U P2) == R(A, B, P1) v R(A, B, P2) holds exactly!
+    # AND require a common ephemeral return port (1024-65535) permitted by BOTH destination egress
+    # and source ingress for TCP/UDP flows.
+    ephemeral = PortSet.ephemeral_aws()
+
+    def _return_ephemeral_ports(nacl_eff: EffectiveNACL | None, direction: str, peer_ips: IPSet, proto: str) -> PortSet:
+        if nacl_eff is None:
+            return ephemeral
+        rev_space = nacl_eff.ingress_allow if direction == "ingress" else nacl_eff.egress_allow
+        probe = FlowSpace([FlowRect(proto, peer_ips, ephemeral)])
+        matched = probe.intersect(rev_space)
+        ports_out = PortSet.empty()
+        for r in matched.rects:
+            if r.protocol == proto:
+                ports_out = ports_out.union(r.ports)
+        return ports_out
+
     src_ports_by_proto: dict[str, PortSet] = {}
     for rect in out_eff.rects:
         src_ports_by_proto[rect.protocol] = (
@@ -476,16 +491,33 @@ def _check_subnet_to_subnet(
         )
 
     common_rects: list[FlowRect] = []
+    return_mismatch = False
     for rect in in_eff.rects:
         src_p = src_ports_by_proto.get(rect.protocol)
         if src_p is None:
             continue
         common_p = rect.ports.intersect(src_p)
-        if not common_p.is_empty():
-            common_rects.append(FlowRect(rect.protocol, rect.ips, common_p))
+        if common_p.is_empty():
+            continue
+        if rect.protocol in ("tcp", "udp"):
+            src_ret = _return_ephemeral_ports(src_nacl, "ingress", dst_ips, rect.protocol)
+            dst_ret = _return_ephemeral_ports(dst_nacl, "egress", src_ips, rect.protocol)
+            if src_ret.intersect(dst_ret).is_empty():
+                return_mismatch = True
+                continue
+        common_rects.append(FlowRect(rect.protocol, rect.ips, common_p))
 
     allowed = FlowSpace(common_rects)
     if allowed.is_empty():
+        if return_mismatch:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Blocked: forward port is permitted, but destination NACL `{dst_nacl_addr or 'default'}` "
+                    f"egress and source NACL `{src_nacl_addr or 'default'}` ingress share no common ephemeral return port."
+                ),
+            )
         return PathCheckResult(
             status=ReachabilityStatus.UNREACHABLE,
             allowed_space=FlowSpace.empty(),

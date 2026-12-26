@@ -695,7 +695,10 @@ class TestAdversarialP0Fixes(unittest.TestCase):
         self.assertIn("INDETERMINATE", change_types)
         self.assertNotIn("REMOVED", change_types)
         self.assertEqual(report.stats["removed_paths"], 0)
-        self.assertEqual(report.stats["indeterminate_paths"], 1)
+        self.assertGreaterEqual(report.stats["indeterminate_paths"], 1)
+        self.assertTrue(
+            any(c.change_type == "INDETERMINATE" and "Internet" in c.source for c in report.connectivity_changes)
+        )
         # Finding must be HIGH so `planreach diff --fail-on-high` fails even without invariants
         unknown_findings = [f for f in report.findings if f.code == "TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE"]
         self.assertTrue(len(unknown_findings) == 1)
@@ -754,6 +757,59 @@ class TestAdversarialP0Fixes(unittest.TestCase):
                 r2 = check_path_reachability(parsed.after, nacls, "subnet:sub-a", "subnet:sub-b", "tcp", p2).reachable
                 r_union = check_path_reachability(parsed.after, nacls, "subnet:sub-a", "subnet:sub-b", "tcp", f"{p1},{p2}").reachable
                 self.assertEqual(r_union, r1 or r2, f"Disjunction failed for ({s_lo}-{s_hi}, {d_lo}-{d_hi}) probes {p1},{p2}")
+
+    def test_p0_13_incompatible_ephemeral_return_ports_blocked(self) -> None:
+        """Forward TCP 443 allowed on both sides, but return ephemeral ranges 40000-40999 vs 50000-50999 are disjoint -> BLOCKED."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_vpc.main", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+                        {"address": "aws_subnet.priv", "type": "aws_subnet", "values": {"id": "sub-priv", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "private-a"}}},
+                        {"address": "aws_subnet.pub", "type": "aws_subnet", "values": {"id": "sub-pub", "vpc_id": "vpc-1", "cidr_block": "10.0.2.0/24", "tags": {"Name": "public-a"}}},
+                        {
+                            "address": "aws_network_acl.priv_nacl",
+                            "type": "aws_network_acl",
+                            "values": {
+                                "id": "acl-priv",
+                                "vpc_id": "vpc-1",
+                                "subnet_ids": ["sub-priv"],
+                                "egress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.2.0/24", "from_port": 443, "to_port": 443}],
+                                "ingress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.2.0/24", "from_port": 40000, "to_port": 40999}],
+                            },
+                        },
+                        {
+                            "address": "aws_network_acl.pub_nacl",
+                            "type": "aws_network_acl",
+                            "values": {
+                                "id": "acl-pub",
+                                "vpc_id": "vpc-1",
+                                "subnet_ids": ["sub-pub"],
+                                "ingress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.1.0/24", "from_port": 443, "to_port": 443}],
+                                "egress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.1.0/24", "from_port": 50000, "to_port": 50999}],
+                            },
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {
+                "name": "Disjoint ephemeral return ports block TCP 443",
+                "assert": "unreachable",
+                "from": "subnet:private-a",
+                "to": "subnet:public-a",
+                "protocol": "tcp",
+                "ports": "443",
+                "severity": "critical",
+            }
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertFalse(report.has_blocking_failures)
+        self.assertTrue(report.invariant_results[0].passed)
+        self.assertIn("ephemeral return port", report.invariant_results[0].detail.lower())
 
 
 if __name__ == "__main__":

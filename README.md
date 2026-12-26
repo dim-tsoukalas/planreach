@@ -85,7 +85,7 @@ jobs:
           terraform plan -out=tfplan.binary
           terraform show -json tfplan.binary > plan.json
       - name: Run PlanReach
-        uses: dim-tsoukalas/planreach@v0.1.3
+        uses: dim-tsoukalas/planreach@v0.1.4
         with:
           plan-paths: "plan.json"
           invariants: "planreach.yaml"
@@ -147,11 +147,11 @@ invariants:
 
 ---
 
-## Modeling Scope & Current Boundaries (v0.1.3)
+## Modeling Scope & Current Boundaries (v0.1.4)
 
 PlanReach is intentionally explicit about what is mathematically verified today versus what is out of scope:
 
-| Capability | Status (v0.1.3) | Details |
+| Capability | Status (v0.1.4) | Details |
 | :--- | :---: | :--- |
 | **Security Group ingress/egress** | Modeled | Exact IPv4 + IPv6 interval algebra; catches `::/0`, split equivalent CIDRs (`0.0.0.0/1 + 128.0.0.0/1`), partial public CIDRs, SG-to-SG, and `(known after apply)` expression links. |
 | **Subnet Route Tables + Associated NACLs** | Modeled | Interval-based longest-prefix routing (including split IGW routes like `0.0.0.0/1 + 128.0.0.0/1`, `nat`, local VPC, peering) + subnet-associated NACL forward/return rules (empty custom NACLs enforce AWS implicit catch-all DENY). |

@@ -844,20 +844,49 @@ _TERRAFORM_PLAN_SECTIONS: frozenset[str] = frozenset(
 
 
 def validate_terraform_plan_dict(plan: Any, label: str = "<plan>") -> None:
-    """Strictly validate that `plan` is a non-empty Terraform/OpenTofu plan JSON structure."""
+    """Strictly validate that `plan` is a non-empty, non-errored Terraform/OpenTofu plan JSON structure."""
     if not isinstance(plan, dict) or not plan:
         raise InvalidTerraformPlanError(
             f"Invalid Terraform plan `{label}`: expected a non-empty JSON object from `terraform show -json`."
         )
-    has_section = any(k in plan and plan[k] is not None for k in _TERRAFORM_PLAN_SECTIONS)
-    if not has_section:
+    if plan.get("errored") is True:
         raise InvalidTerraformPlanError(
-            f"Invalid Terraform plan `{label}`: missing required Terraform plan sections "
-            f"(`planned_values`, `prior_state`, or `resource_changes`). Verify `terraform show -json` succeeded."
+            f"Invalid Terraform plan `{label}`: plan has `errored: true` (upstream `terraform plan` failed)."
         )
     if "format_version" in plan and not isinstance(plan["format_version"], str):
         raise InvalidTerraformPlanError(
             f"Invalid Terraform plan `{label}`: `format_version` must be a string."
+        )
+    if "planned_values" in plan and plan["planned_values"] is not None:
+        if not isinstance(plan["planned_values"], dict):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `planned_values` must be a JSON object."
+            )
+    if "prior_state" in plan and plan["prior_state"] is not None:
+        if not isinstance(plan["prior_state"], dict):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `prior_state` must be a JSON object."
+            )
+    if "resource_changes" in plan and plan["resource_changes"] is not None:
+        if not isinstance(plan["resource_changes"], list):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `resource_changes` must be a JSON array."
+            )
+    if "configuration" in plan and plan["configuration"] is not None:
+        if not isinstance(plan["configuration"], dict):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `configuration` must be a JSON object."
+            )
+
+    has_valid_section = (
+        isinstance(plan.get("planned_values"), dict)
+        or isinstance(plan.get("prior_state"), dict)
+        or isinstance(plan.get("resource_changes"), list)
+    )
+    if not has_valid_section:
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: missing required Terraform plan sections "
+            f"(`planned_values` object, `prior_state` object, or `resource_changes` list)."
         )
 
 

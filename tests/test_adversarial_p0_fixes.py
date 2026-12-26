@@ -892,6 +892,78 @@ class TestAdversarialP0Fixes(unittest.TestCase):
         self.assertEqual(report.invariant_results[0].status, "unknown")
         self.assertIn("restricted cidr", report.invariant_results[0].detail.lower())
 
+    def test_p0_17_out_of_range_ports_rejected_fail_closed(self) -> None:
+        """Invalid ports like 84430 or 65536 must fail closed as UNKNOWN (never silently pass)."""
+        plan = _sg_plan(
+            "sg-app",
+            "prod-app",
+            [{"ip_protocol": "tcp", "from_port": 8443, "to_port": 8443, "cidr_ipv4": "0.0.0.0/0"}],
+        )
+        for bad_port in ("84430", "65536", "-1", "9000-8000", "abc"):
+            invariants = [
+                {
+                    "name": f"Bad port {bad_port}",
+                    "assert": "unreachable",
+                    "from": "internet",
+                    "to": "sg:prod-app",
+                    "protocol": "tcp",
+                    "ports": bad_port,
+                    "severity": "critical",
+                }
+            ]
+            report = analyze_plan_dicts([plan], invariants=invariants)
+            self.assertTrue(report.has_blocking_failures, f"Expected failure for port {bad_port}")
+            self.assertFalse(report.invariant_results[0].passed)
+            self.assertEqual(report.invariant_results[0].status, "unknown")
+
+    def test_p0_18_malformed_and_errored_plans_rejected(self) -> None:
+        """Plans with invalid section types or errored=true must raise InvalidTerraformPlanError."""
+        from planreach.parsers.terraform_aws import InvalidTerraformPlanError
+
+        bad_plans = [
+            {"planned_values": False},
+            {"resource_changes": {}},
+            {"prior_state": "invalid"},
+            {"errored": True, "format_version": "1.2", "resource_changes": []},
+        ]
+        for bad in bad_plans:
+            with self.assertRaises(InvalidTerraformPlanError, msg=f"Should reject {bad}"):
+                analyze_plan_dicts([bad])
+
+    def test_p1_19_check_and_diff_agree_on_restricted_cidr_narrowing(self) -> None:
+        """Narrowing SG-A egress from 0.0.0.0/0 to 192.0.2.1/32 emits INDETERMINATE (not REMOVED) in diff."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {
+                "values": {
+                    "root_module": {
+                        "resources": [
+                            {"address": "aws_security_group.a", "type": "aws_security_group", "values": {"id": "sg-a", "name": "sg-a", "ingress": [], "egress": []}},
+                            {"address": "aws_security_group.b", "type": "aws_security_group", "values": {"id": "sg-b", "name": "sg-b", "ingress": [], "egress": []}},
+                            {"address": "aws_vpc_security_group_egress_rule.a_out", "type": "aws_vpc_security_group_egress_rule", "values": {"security_group_id": "sg-a", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": "0.0.0.0/0"}},
+                            {"address": "aws_vpc_security_group_ingress_rule.b_in", "type": "aws_vpc_security_group_ingress_rule", "values": {"security_group_id": "sg-b", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "referenced_security_group_id": "sg-a"}},
+                        ]
+                    }
+                }
+            },
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_security_group.a", "type": "aws_security_group", "values": {"id": "sg-a", "name": "sg-a", "ingress": [], "egress": []}},
+                        {"address": "aws_security_group.b", "type": "aws_security_group", "values": {"id": "sg-b", "name": "sg-b", "ingress": [], "egress": []}},
+                        {"address": "aws_vpc_security_group_egress_rule.a_out", "type": "aws_vpc_security_group_egress_rule", "values": {"security_group_id": "sg-a", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": "192.0.2.1/32"}},
+                        {"address": "aws_vpc_security_group_ingress_rule.b_in", "type": "aws_vpc_security_group_ingress_rule", "values": {"security_group_id": "sg-b", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "referenced_security_group_id": "sg-a"}},
+                    ]
+                }
+            },
+        }
+        report = analyze_plan_dicts([plan])
+        sg_changes = [c for c in report.connectivity_changes if "sg-a" in c.source and "sg-b" in c.destination]
+        self.assertEqual(len(sg_changes), 1)
+        self.assertEqual(sg_changes[0].change_type, "INDETERMINATE")
+        self.assertEqual(report.stats["removed_paths"], 0)
+        self.assertEqual(report.stats["indeterminate_paths"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

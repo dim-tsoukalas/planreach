@@ -809,19 +809,52 @@ def compute_connectivity_diff(
                         )
                     )
             else:
-                sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
-                for proto, port_summary in _group_by_protocol(removed):
-                    changes.append(
-                        ConnectivityChange(
-                            change_type="REMOVED",
-                            source=src_disp,
-                            destination=dst_disp,
-                            protocol=proto,
-                            ports=port_summary,
-                            reason=f"Existing {layer_hint} rule removed or narrowed in plan",
-                            severity=sev,
-                        )
+                # For SG-to-SG edges, check if a narrowed restricted CIDR makes planned reachability uncertain
+                indet_slice = FlowSpace.empty()
+                indet_sg_reason = ""
+                if (
+                    src_key != INTERNET_LABEL
+                    and not dst_key.startswith("subnet::")
+                    and src_key in after.security_groups
+                    and dst_key in after.security_groups
+                ):
+                    sg_eval = _sg_to_sg_eval(
+                        after.security_groups[src_key],
+                        after.security_groups[dst_key],
+                        after,
                     )
+                    indet_slice = removed.intersect(sg_eval.uncertain_flows)
+                    indet_sg_reason = sg_eval.uncertain_reason
+
+                if not indet_slice.is_empty():
+                    for proto, port_summary in _group_by_protocol(indet_slice):
+                        changes.append(
+                            ConnectivityChange(
+                                change_type="INDETERMINATE",
+                                source=src_disp,
+                                destination=dst_disp,
+                                protocol=proto,
+                                ports=port_summary,
+                                reason=f"Cannot confirm removal: {indet_sg_reason}",
+                                severity=Severity.HIGH,
+                            )
+                        )
+
+                def_removed = removed.subtract(indet_slice)
+                if not def_removed.is_empty():
+                    sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
+                    for proto, port_summary in _group_by_protocol(def_removed):
+                        changes.append(
+                            ConnectivityChange(
+                                change_type="REMOVED",
+                                source=src_disp,
+                                destination=dst_disp,
+                                protocol=proto,
+                                ports=port_summary,
+                                reason=f"Existing {layer_hint} rule removed or narrowed in plan",
+                                severity=sev,
+                            )
+                        )
 
     return changes
 

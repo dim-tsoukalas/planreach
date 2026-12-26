@@ -355,9 +355,14 @@ class PortSet:
 
     @classmethod
     def from_spec(cls, spec: str | int | None) -> PortSet:
-        """Parse human specs like '443', '80,443,8000-8080', or '*' / 'all'."""
+        """Parse human specs like '443', '80,443,8000-8080', or '*' / 'all'.
+
+        Raises ValueError for non-numeric tokens, inverted ranges, or ports outside 0-65535.
+        """
         if spec is None:
             return cls.all()
+        if isinstance(spec, bool):
+            raise ValueError(f"Invalid port specification `{spec}`: boolean is not a valid port.")
         raw = str(spec).strip().lower()
         if raw in ("", "*", "all", "any"):
             return cls.all()
@@ -367,12 +372,22 @@ class PortSet:
             if not tok:
                 continue
             if "-" in tok:
-                lo_s, hi_s = tok.split("-", 1)
-                lo, hi = int(lo_s.strip()), int(hi_s.strip())
-                ranges.append((max(0, min(lo, hi)), min(MAX_PORT, max(lo, hi))))
+                parts = tok.split("-")
+                if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                    raise ValueError(f"Invalid port range `{tok}` (expected 'start-end' within 0-{MAX_PORT}).")
+                lo, hi = int(parts[0].strip()), int(parts[1].strip())
+                if lo < 0 or hi < 0 or lo > MAX_PORT or hi > MAX_PORT:
+                    raise ValueError(f"Port range `{tok}` out of valid bounds 0-{MAX_PORT}.")
+                if lo > hi:
+                    raise ValueError(f"Inverted port range `{tok}` (start > end).")
+                ranges.append((lo, hi))
             else:
                 p = int(tok)
-                ranges.append((max(0, p), min(MAX_PORT, p)))
+                if p < 0 or p > MAX_PORT:
+                    raise ValueError(f"Port `{p}` out of valid bounds 0-{MAX_PORT}.")
+                ranges.append((p, p))
+        if not ranges:
+            raise ValueError(f"Empty port specification `{spec}`.")
         return cls(IntervalSet(ranges))
 
     def is_empty(self) -> bool:

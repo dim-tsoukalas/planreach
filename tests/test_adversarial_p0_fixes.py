@@ -964,6 +964,79 @@ class TestAdversarialP0Fixes(unittest.TestCase):
         self.assertEqual(report.stats["removed_paths"], 0)
         self.assertEqual(report.stats["indeterminate_paths"], 1)
 
+    def test_p0_20_misspelled_yaml_invariant_keys_rejected(self) -> None:
+        """Misspelled YAML keys like `protcol: udp` must fail closed (both YAML load and dict evaluation)."""
+        import tempfile
+        from pathlib import Path
+        from planreach.engine.invariants import load_invariants_yaml
+
+        plan = _sg_plan(
+            "sg-app",
+            "prod-app",
+            [{"ip_protocol": "tcp", "from_port": 8443, "to_port": 8443, "cidr_ipv4": "0.0.0.0/0"}],
+        )
+        # In-memory evaluation fails closed as unknown
+        rep = analyze_plan_dicts(
+            [plan],
+            invariants=[
+                {
+                    "name": "Misspelled key",
+                    "assert": "reachable",
+                    "from": "internet",
+                    "to": "sg:prod-app",
+                    "protcol": "udp",
+                    "ports": "8443",
+                }
+            ],
+        )
+        self.assertTrue(rep.has_blocking_failures)
+        self.assertFalse(rep.invariant_results[0].passed)
+        self.assertEqual(rep.invariant_results[0].status, "unknown")
+        self.assertIn("protcol", rep.invariant_results[0].detail)
+
+        # YAML file loader rejects misspelled key with ValueError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_yaml = Path(tmpdir) / "bad.yaml"
+            bad_yaml.write_text(
+                "invariants:\n  - assert: reachable\n    from: internet\n    to: sg:prod-app\n    protcol: udp\n    ports: 8443\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_invariants_yaml(bad_yaml)
+
+    def test_p1_21_symmetric_connectivity_uncertainty_transitions(self) -> None:
+        """Verify symmetric 3-state diff: Unknown->Reachable, Blocked->Unknown, and Unknown->Blocked all emit INDETERMINATE."""
+
+        def _sg_pair_resources(egress_cidr: str | None) -> list[dict[str, Any]]:
+            res: list[dict[str, Any]] = [
+                {"address": "aws_security_group.a", "type": "aws_security_group", "values": {"id": "sg-a", "name": "sg-a", "ingress": [], "egress": []}},
+                {"address": "aws_security_group.b", "type": "aws_security_group", "values": {"id": "sg-b", "name": "sg-b", "ingress": [], "egress": []}},
+                {"address": "aws_vpc_security_group_ingress_rule.b_in", "type": "aws_vpc_security_group_ingress_rule", "values": {"security_group_id": "sg-b", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "referenced_security_group_id": "sg-a"}},
+            ]
+            if egress_cidr is not None:
+                res.append(
+                    {"address": "aws_vpc_security_group_egress_rule.a_out", "type": "aws_vpc_security_group_egress_rule", "values": {"security_group_id": "sg-a", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": egress_cidr}}
+                )
+            return res
+
+        cases = [
+            ("Unknown -> Reachable", "192.0.2.1/32", "0.0.0.0/0"),
+            ("Blocked -> Unknown", None, "192.0.2.1/32"),
+            ("Unknown -> Blocked", "192.0.2.1/32", None),
+        ]
+        for label, before_cidr, after_cidr in cases:
+            plan = {
+                "format_version": "1.2",
+                "prior_state": {"values": {"root_module": {"resources": _sg_pair_resources(before_cidr)}}},
+                "planned_values": {"root_module": {"resources": _sg_pair_resources(after_cidr)}},
+            }
+            rep = analyze_plan_dicts([plan])
+            sg_changes = [c for c in rep.connectivity_changes if "sg-a" in c.source and "sg-b" in c.destination]
+            self.assertEqual(len(sg_changes), 1, f"{label}: expected 1 INDETERMINATE change, got {sg_changes}")
+            self.assertEqual(sg_changes[0].change_type, "INDETERMINATE", f"{label} failed")
+            self.assertEqual(rep.stats["opened_paths"], 0, f"{label} should not report OPENED")
+            self.assertEqual(rep.stats["removed_paths"], 0, f"{label} should not report REMOVED")
+
 
 if __name__ == "__main__":
     unittest.main()

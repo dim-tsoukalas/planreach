@@ -655,8 +655,8 @@ def _check_subnet_to_subnet(
 def _collect_edges(
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
-) -> dict[tuple[str, str], FlowSpace]:
-    """Build normalized effective edge map {(src_key, dst_key): FlowSpace} for diffing."""
+) -> tuple[dict[tuple[str, str], FlowSpace], dict[tuple[str, str], tuple[FlowSpace, str]]]:
+    """Build normalized effective definite and uncertain edge maps for 3-state diffing."""
     edges: dict[tuple[str, str], FlowSpace] = {}
     sgs = sorted(snapshot.security_groups.values(), key=lambda s: s.address)
 
@@ -677,7 +677,8 @@ def _collect_edges(
                 fs = FlowSpace([rect])
                 edges[key] = edges[key].union(fs) if key in edges else fs
 
-    # 2. Security Group -> Security Group edges
+    # 2. Security Group -> Security Group edges (definite + uncertain)
+    uncertain_edges: dict[tuple[str, str], tuple[FlowSpace, str]] = {}
     sg_pairs_of_interest: set[tuple[str, str]] = set()
     for sg in sgs:
         for rule in sg.rules:
@@ -692,9 +693,14 @@ def _collect_edges(
     for src_addr, dst_addr in sorted(sg_pairs_of_interest):
         src_sg = snapshot.security_groups[src_addr]
         dst_sg = snapshot.security_groups[dst_addr]
-        fs = _sg_to_sg_flows(src_sg, dst_sg, snapshot)
-        if not fs.is_empty():
-            edges[(src_addr, dst_addr)] = fs
+        sg_eval = _sg_to_sg_eval(src_sg, dst_sg, snapshot)
+        if not sg_eval.definite_flows.is_empty():
+            edges[(src_addr, dst_addr)] = sg_eval.definite_flows
+        if not sg_eval.uncertain_flows.is_empty():
+            uncertain_edges[(src_addr, dst_addr)] = (
+                sg_eval.uncertain_flows,
+                sg_eval.uncertain_reason,
+            )
 
     # 3. Subnet layer: Internet -> Subnet (Route Table IGW + Associated NACL)
     for sub in sorted(snapshot.subnets.values(), key=lambda s: s.address):
@@ -702,7 +708,7 @@ def _collect_edges(
         if not sub_eval.is_unknown and not sub_eval.allowed_space.is_empty():
             edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = sub_eval.allowed_space
 
-    return edges
+    return edges, uncertain_edges
 
 
 def _format_endpoint(key: str, before: NetworkSnapshot, after: NetworkSnapshot) -> str:
@@ -739,14 +745,14 @@ def _edge_is_indeterminate_in_after(
     dst_sg = after.security_groups.get(dst_key)
     if dst_sg and ("ingress" in dst_sg.unknown_fields or "unknown" in dst_sg.unknown_fields):
         return (
-            f"Cannot confirm removal: Terraform `after_unknown` marks ingress on `{dst_sg.address}` "
+            f"Cannot confirm change: Terraform `after_unknown` marks ingress on `{dst_sg.address}` "
             f"unknown until apply ({', '.join(sorted(dst_sg.unknown_fields))})."
         )
     if src_key != INTERNET_LABEL and src_key in after.security_groups:
         src_sg = after.security_groups[src_key]
         if "egress" in src_sg.unknown_fields or "unknown" in src_sg.unknown_fields:
             return (
-                f"Cannot confirm removal: Terraform `after_unknown` marks egress on `{src_sg.address}` "
+                f"Cannot confirm change: Terraform `after_unknown` marks egress on `{src_sg.address}` "
                 f"unknown until apply ({', '.join(sorted(src_sg.unknown_fields))})."
             )
     return None
@@ -758,19 +764,47 @@ def compute_connectivity_diff(
     before_nacls: dict[str, EffectiveNACL],
     after_nacls: dict[str, EffectiveNACL],
 ) -> list[ConnectivityChange]:
-    """Compute exact before-vs-after connectivity diff (OPENED, REMOVED, and INDETERMINATE flows)."""
-    before_edges = _collect_edges(before, before_nacls)
-    after_edges = _collect_edges(after, after_nacls)
+    """Compute symmetric 3-state before-vs-after connectivity diff (OPENED, REMOVED, INDETERMINATE).
 
-    all_keys = sorted(set(before_edges.keys()) | set(after_edges.keys()))
+    Preserves uncertainty in BOTH before and after snapshots across all transitions:
+      - Blocked -> Reachable    => OPENED
+      - Reachable -> Blocked    => REMOVED
+      - Reachable -> Unknown    => INDETERMINATE
+      - Unknown -> Reachable    => INDETERMINATE
+      - Blocked -> Unknown      => INDETERMINATE
+      - Unknown -> Blocked      => INDETERMINATE
+    """
+    before_def, before_unc = _collect_edges(before, before_nacls)
+    after_def, after_unc = _collect_edges(after, after_nacls)
+
+    all_keys = sorted(
+        set(before_def.keys())
+        | set(before_unc.keys())
+        | set(after_def.keys())
+        | set(after_unc.keys())
+    )
     changes: list[ConnectivityChange] = []
 
     for src_key, dst_key in all_keys:
-        b_space = before_edges.get((src_key, dst_key), FlowSpace.empty())
-        a_space = after_edges.get((src_key, dst_key), FlowSpace.empty())
+        b_def = before_def.get((src_key, dst_key), FlowSpace.empty())
+        b_unc, b_unc_reason = before_unc.get((src_key, dst_key), (FlowSpace.empty(), ""))
+        a_def = after_def.get((src_key, dst_key), FlowSpace.empty())
+        a_unc, a_unc_reason = after_unc.get((src_key, dst_key), (FlowSpace.empty(), ""))
 
-        opened = a_space.subtract(b_space)
-        removed = b_space.subtract(a_space)
+        b_known_or_unc = b_def.union(b_unc)
+        a_known_or_unc = a_def.union(a_unc)
+
+        # 1. Blocked -> Reachable (strictly OPENED)
+        opened = a_def.subtract(b_known_or_unc)
+
+        # 2. Reachable -> Blocked (candidate REMOVED unless after is masked by after_unknown)
+        raw_removed = b_def.subtract(a_known_or_unc)
+
+        # 3. Uncertain transitions (all symmetric cases!)
+        reach_to_unc = b_def.intersect(a_unc)
+        unc_to_reach = b_unc.intersect(a_def)
+        blocked_to_unc = a_unc.subtract(b_known_or_unc)
+        unc_to_blocked = b_unc.subtract(a_known_or_unc)
 
         src_disp = _format_endpoint(src_key, before, after)
         dst_disp = _format_endpoint(dst_key, before, after)
@@ -791,12 +825,12 @@ def compute_connectivity_diff(
                     )
                 )
 
-        if not removed.is_empty():
-            indeterminate_reason = _edge_is_indeterminate_in_after(
+        if not raw_removed.is_empty():
+            after_unknown_reason = _edge_is_indeterminate_in_after(
                 src_key, dst_key, after, after_nacls
             )
-            if indeterminate_reason is not None:
-                for proto, port_summary in _group_by_protocol(removed):
+            if after_unknown_reason is not None:
+                for proto, port_summary in _group_by_protocol(raw_removed):
                     changes.append(
                         ConnectivityChange(
                             change_type="INDETERMINATE",
@@ -804,57 +838,46 @@ def compute_connectivity_diff(
                             destination=dst_disp,
                             protocol=proto,
                             ports=port_summary,
-                            reason=indeterminate_reason,
+                            reason=after_unknown_reason,
                             severity=Severity.HIGH,
                         )
                     )
             else:
-                # For SG-to-SG edges, check if a narrowed restricted CIDR makes planned reachability uncertain
-                indet_slice = FlowSpace.empty()
-                indet_sg_reason = ""
-                if (
-                    src_key != INTERNET_LABEL
-                    and not dst_key.startswith("subnet::")
-                    and src_key in after.security_groups
-                    and dst_key in after.security_groups
-                ):
-                    sg_eval = _sg_to_sg_eval(
-                        after.security_groups[src_key],
-                        after.security_groups[dst_key],
-                        after,
+                sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
+                for proto, port_summary in _group_by_protocol(raw_removed):
+                    changes.append(
+                        ConnectivityChange(
+                            change_type="REMOVED",
+                            source=src_disp,
+                            destination=dst_disp,
+                            protocol=proto,
+                            ports=port_summary,
+                            reason=f"Existing {layer_hint} rule removed or narrowed in plan",
+                            severity=sev,
+                        )
                     )
-                    indet_slice = removed.intersect(sg_eval.uncertain_flows)
-                    indet_sg_reason = sg_eval.uncertain_reason
 
-                if not indet_slice.is_empty():
-                    for proto, port_summary in _group_by_protocol(indet_slice):
-                        changes.append(
-                            ConnectivityChange(
-                                change_type="INDETERMINATE",
-                                source=src_disp,
-                                destination=dst_disp,
-                                protocol=proto,
-                                ports=port_summary,
-                                reason=f"Cannot confirm removal: {indet_sg_reason}",
-                                severity=Severity.HIGH,
-                            )
+        # Emit INDETERMINATE for each uncertain transition with exact explanation
+        uncertain_transitions = [
+            (reach_to_unc, f"Reachable -> Unknown: {a_unc_reason}"),
+            (unc_to_reach, f"Unknown -> Reachable (cannot prove newly opened): {b_unc_reason}"),
+            (blocked_to_unc, f"Blocked -> Unknown (newly possible path): {a_unc_reason}"),
+            (unc_to_blocked, f"Unknown -> Blocked (cannot prove previously reachable): {b_unc_reason}"),
+        ]
+        for flow_slice, reason_txt in uncertain_transitions:
+            if not flow_slice.is_empty():
+                for proto, port_summary in _group_by_protocol(flow_slice):
+                    changes.append(
+                        ConnectivityChange(
+                            change_type="INDETERMINATE",
+                            source=src_disp,
+                            destination=dst_disp,
+                            protocol=proto,
+                            ports=port_summary,
+                            reason=reason_txt,
+                            severity=Severity.HIGH,
                         )
-
-                def_removed = removed.subtract(indet_slice)
-                if not def_removed.is_empty():
-                    sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
-                    for proto, port_summary in _group_by_protocol(def_removed):
-                        changes.append(
-                            ConnectivityChange(
-                                change_type="REMOVED",
-                                source=src_disp,
-                                destination=dst_disp,
-                                protocol=proto,
-                                ports=port_summary,
-                                reason=f"Existing {layer_hint} rule removed or narrowed in plan",
-                                severity=sev,
-                            )
-                        )
+                    )
 
     return changes
 

@@ -13,15 +13,77 @@ from planreach.models.network import NetworkSnapshot
 from planreach.models.report import Finding, InvariantResult, ReachabilityStatus, Severity
 
 
+_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"version", "invariants"})
+_COMMON_INVARIANT_KEYS: frozenset[str] = frozenset({"name", "assert", "severity"})
+_PATH_INVARIANT_KEYS: frozenset[str] = _COMMON_INVARIANT_KEYS | frozenset(
+    {"from", "to", "protocol", "ports"}
+)
+_GLOBAL_ASSERTIONS: frozenset[str] = frozenset(
+    {"no_shadowed_rules", "no_stateless_traps", "no_sg_inline_conflicts"}
+)
+_VALID_SEVERITIES: frozenset[str] = frozenset(s.value for s in Severity)
+
+
+def _validate_invariant_entry(inv: Any, idx: int) -> str | None:
+    """Strictly validate a single invariant dict, rejecting misspelled/unknown keys and invalid severity."""
+    if not isinstance(inv, dict):
+        return f"Invariant #{idx} must be a YAML mapping/object."
+
+    assertion_raw = inv.get("assert")
+    if not isinstance(assertion_raw, str) or not assertion_raw.strip():
+        return f"Invariant #{idx} is missing required string field `assert`."
+    assertion = assertion_raw.strip().lower()
+
+    if assertion in ("unreachable", "reachable"):
+        allowed = _PATH_INVARIANT_KEYS
+    elif assertion in _GLOBAL_ASSERTIONS:
+        allowed = _COMMON_INVARIANT_KEYS
+    else:
+        return (
+            f"Unsupported invariant assertion `{assertion_raw}` "
+            f"(expected one of: reachable, unreachable, {', '.join(sorted(_GLOBAL_ASSERTIONS))})."
+        )
+
+    unknown_keys = sorted(str(k) for k in inv.keys() if k not in allowed)
+    if unknown_keys:
+        return (
+            f"Unknown or misspelled invariant key(s): {', '.join(f'`{k}`' for k in unknown_keys)}. "
+            f"Allowed keys for `{assertion}`: {', '.join(sorted(allowed))}."
+        )
+
+    if "severity" in inv and inv["severity"] is not None:
+        sev_str = str(inv["severity"]).strip().lower()
+        if sev_str not in _VALID_SEVERITIES:
+            return (
+                f"Invalid severity `{inv['severity']}` "
+                f"(expected one of: {', '.join(sorted(_VALID_SEVERITIES))})."
+            )
+
+    if assertion in ("unreachable", "reachable"):
+        if not str(inv.get("from") or "").strip() or not str(inv.get("to") or "").strip():
+            return f"Invariant `{assertion}` requires non-empty `from` and `to` fields."
+
+    return None
+
+
 def load_invariants_yaml(path: str | Path) -> list[dict[str, Any]]:
-    """Load invariant definitions from a YAML file."""
+    """Load and strictly validate invariant definitions from a YAML file."""
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError(f"Invariants file not found: {file_path}")
     with file_path.open("r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh) or {}
+        data = yaml.safe_load(fh)
     if not isinstance(data, dict) or not isinstance(data.get("invariants"), list):
         raise ValueError(f"Invalid invariants YAML format in {file_path}: expected top-level 'invariants:' list.")
+    unknown_top = sorted(str(k) for k in data.keys() if k not in _ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ValueError(
+            f"Invalid invariants YAML in {file_path}: unknown top-level key(s): {', '.join(unknown_top)}."
+        )
+    for idx, inv in enumerate(data["invariants"], start=1):
+        err = _validate_invariant_entry(inv, idx)
+        if err is not None:
+            raise ValueError(f"Invalid invariants YAML in {file_path}: {err}")
     return data["invariants"]
 
 
@@ -35,13 +97,24 @@ def evaluate_invariants(
     results: list[InvariantResult] = []
 
     for idx, inv in enumerate(invariants, start=1):
-        name = str(inv.get("name") or f"Invariant #{idx}")
+        name = str(inv.get("name") or f"Invariant #{idx}") if isinstance(inv, dict) else f"Invariant #{idx}"
+        schema_err = _validate_invariant_entry(inv, idx)
+        if schema_err is not None:
+            results.append(
+                InvariantResult(
+                    name=name,
+                    assertion=str(inv.get("assert") or "invalid") if isinstance(inv, dict) else "invalid",
+                    passed=False,
+                    status="unknown",
+                    severity=Severity.CRITICAL,
+                    detail=f"Schema validation error: {schema_err}",
+                )
+            )
+            continue
+
         assertion = str(inv.get("assert") or "").strip().lower()
         sev_raw = str(inv.get("severity") or "critical").strip().lower()
-        try:
-            severity = Severity(sev_raw)
-        except ValueError:
-            severity = Severity.CRITICAL
+        severity = Severity(sev_raw)
 
         if assertion in ("unreachable", "reachable"):
             src = str(inv.get("from") or "")

@@ -41,6 +41,7 @@ class RouteTable:
     routes: list[Route] = field(default_factory=list)
     associated_subnets: list[str] = field(default_factory=list)
     is_main: bool = False
+    unknown_fields: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -69,6 +70,7 @@ class SecurityGroup:
     has_inline_egress: bool = False
     has_standalone_ingress: bool = False
     has_standalone_egress: bool = False
+    unknown_fields: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -93,6 +95,7 @@ class NetworkACL:
     name: str | None = None
     subnet_refs: list[str] = field(default_factory=list)
     rules: list[NACLRule] = field(default_factory=list)
+    unknown_fields: set[str] = field(default_factory=set)
 
 
 @dataclass

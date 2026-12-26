@@ -649,6 +649,191 @@ def _namespace_config_refs(
     return out
 
 
+# Policy-relevant attributes in Terraform `change.after_unknown` that invalidate deterministic guarantees
+_SG_UNKNOWN_KEYS: frozenset[str] = frozenset({"ingress", "egress"})
+_SG_RULE_UNKNOWN_KEYS: frozenset[str] = frozenset(
+    {
+        "cidr_blocks",
+        "ipv6_cidr_blocks",
+        "cidr_ipv4",
+        "cidr_ipv6",
+        "from_port",
+        "to_port",
+        "protocol",
+        "ip_protocol",
+        "referenced_security_group_id",
+        "source_security_group_id",
+        "security_group_id",
+        "type",
+        "self",
+    }
+)
+_NACL_UNKNOWN_KEYS: frozenset[str] = frozenset({"ingress", "egress", "subnet_ids"})
+_NACL_RULE_UNKNOWN_KEYS: frozenset[str] = frozenset(
+    {
+        "cidr_block",
+        "ipv6_cidr_block",
+        "from_port",
+        "to_port",
+        "protocol",
+        "rule_action",
+        "rule_number",
+        "egress",
+        "network_acl_id",
+    }
+)
+_RT_UNKNOWN_KEYS: frozenset[str] = frozenset({"route"})
+_ROUTE_UNKNOWN_KEYS: frozenset[str] = frozenset(
+    {
+        "destination_cidr_block",
+        "destination_ipv6_cidr_block",
+        "gateway_id",
+        "nat_gateway_id",
+        "vpc_peering_connection_id",
+        "route_table_id",
+    }
+)
+
+
+def _has_unknown_value(val: Any) -> bool:
+    """Return True if a Terraform `after_unknown` subtree contains any True marker."""
+    if val is True:
+        return True
+    if isinstance(val, dict):
+        return any(_has_unknown_value(v) for v in val.values())
+    if isinstance(val, list):
+        return any(_has_unknown_value(v) for v in val)
+    return False
+
+
+def _extract_after_unknown_map(
+    resource_changes: list[dict[str, Any]],
+    namespace: str,
+) -> dict[str, dict[str, Any]]:
+    """Map namespaced resource address -> `change.after_unknown` dict for non-deleted resources."""
+    out: dict[str, dict[str, Any]] = {}
+    for rc in resource_changes:
+        if not isinstance(rc, dict):
+            continue
+        addr = str(rc.get("address") or "")
+        if not addr:
+            continue
+        change = rc.get("change") or {}
+        actions = change.get("actions") or []
+        if actions == ["delete"]:
+            continue
+        au = change.get("after_unknown")
+        if isinstance(au, dict) and au:
+            ns_addr = f"{namespace}::{addr}" if namespace else addr
+            out[ns_addr] = au
+    return out
+
+
+def _apply_after_unknown(
+    snapshot: NetworkSnapshot,
+    after_resources: list[dict[str, Any]],
+    after_unknown_map: dict[str, dict[str, Any]],
+    config_refs: dict[str, dict[str, str]],
+) -> None:
+    """Propagate policy-relevant Terraform `after_unknown` flags onto modeled SGs, NACLs, and RouteTables."""
+    # Map resource address -> resource dict for standalone rule lookups
+    res_by_addr: dict[str, dict[str, Any]] = {
+        str(r.get("address") or ""): r for r in after_resources if isinstance(r, dict)
+    }
+
+    for addr, au in after_unknown_map.items():
+        res = res_by_addr.get(addr)
+        res_id = (res.get("values") or {}).get("id") if isinstance(res, dict) else None
+        canonical_addr = snapshot.resolve_ref(res_id) if res_id else addr
+        if canonical_addr not in snapshot.security_groups and canonical_addr not in snapshot.nacls and canonical_addr not in snapshot.route_tables:
+            canonical_addr = addr
+
+        if canonical_addr in snapshot.security_groups:
+            sg = snapshot.security_groups[canonical_addr]
+            for key in _SG_UNKNOWN_KEYS:
+                if key in au and _has_unknown_value(au[key]):
+                    sg.unknown_fields.add(key)
+
+        elif canonical_addr in snapshot.nacls:
+            nacl = snapshot.nacls[canonical_addr]
+            for key in _NACL_UNKNOWN_KEYS:
+                if key in au and _has_unknown_value(au[key]):
+                    nacl.unknown_fields.add(key)
+
+        elif canonical_addr in snapshot.route_tables:
+            rt = snapshot.route_tables[canonical_addr]
+            for key in _RT_UNKNOWN_KEYS:
+                if key in au and _has_unknown_value(au[key]):
+                    rt.unknown_fields.add(key)
+
+        else:
+            if not res:
+                continue
+            rtype = str(res.get("type") or "")
+            values = res.get("values") or {}
+
+            if rtype in (
+                "aws_security_group_rule",
+                "aws_vpc_security_group_ingress_rule",
+                "aws_vpc_security_group_egress_rule",
+            ):
+                bad_keys = sorted(k for k in _SG_RULE_UNKNOWN_KEYS if k in au and _has_unknown_value(au[k]))
+                if not bad_keys:
+                    continue
+                direction = (
+                    "ingress"
+                    if rtype.endswith("ingress_rule")
+                    else "egress"
+                    if rtype.endswith("egress_rule")
+                    else str(values.get("type") or "unknown").lower()
+                )
+                raw_sg_ref = _resolve_field_ref(values, "security_group_id", addr, config_refs)
+                resolved_sg = snapshot.resolve_ref(raw_sg_ref)
+                # Note: security_group_id alone being unknown when config_refs already resolved it is safe;
+                # ignore security_group_id if resolved_sg matched a modeled SG!
+                if resolved_sg and resolved_sg in snapshot.security_groups:
+                    effective_bad = [k for k in bad_keys if k != "security_group_id"]
+                    if "referenced_security_group_id" in effective_bad and _resolve_field_ref(
+                        values, "referenced_security_group_id", addr, config_refs
+                    ):
+                        effective_bad = [k for k in effective_bad if k != "referenced_security_group_id"]
+                    if "source_security_group_id" in effective_bad and _resolve_field_ref(
+                        values, "source_security_group_id", addr, config_refs
+                    ):
+                        effective_bad = [k for k in effective_bad if k != "source_security_group_id"]
+                    if effective_bad:
+                        sg = snapshot.security_groups[resolved_sg]
+                        sg.unknown_fields.add(direction)
+                        for k in effective_bad:
+                            sg.unknown_fields.add(f"{addr}.{k}")
+
+            elif rtype == "aws_network_acl_rule":
+                bad_keys = sorted(k for k in _NACL_RULE_UNKNOWN_KEYS if k in au and _has_unknown_value(au[k]))
+                raw_nacl_ref = _resolve_field_ref(values, "network_acl_id", addr, config_refs)
+                resolved_nacl = snapshot.resolve_ref(raw_nacl_ref)
+                if resolved_nacl and resolved_nacl in snapshot.nacls:
+                    effective_bad = [k for k in bad_keys if k != "network_acl_id"]
+                    if effective_bad:
+                        nacl = snapshot.nacls[resolved_nacl]
+                        for k in effective_bad:
+                            nacl.unknown_fields.add(f"{addr}.{k}")
+
+            elif rtype == "aws_route":
+                bad_keys = sorted(k for k in _ROUTE_UNKNOWN_KEYS if k in au and _has_unknown_value(au[k]))
+                raw_rt_ref = _resolve_field_ref(values, "route_table_id", addr, config_refs)
+                resolved_rt = snapshot.resolve_ref(raw_rt_ref)
+                if resolved_rt and resolved_rt in snapshot.route_tables:
+                    effective_bad = [k for k in bad_keys if k != "route_table_id"]
+                    # Allow gateway_id/nat_gateway_id to be unknown if config_refs resolved the gateway type
+                    for gw_key in ("gateway_id", "nat_gateway_id", "vpc_peering_connection_id"):
+                        if gw_key in effective_bad and _resolve_field_ref(values, gw_key, addr, config_refs):
+                            effective_bad = [k for k in effective_bad if k != gw_key]
+                    if effective_bad:
+                        rt = snapshot.route_tables[resolved_rt]
+                        for k in effective_bad:
+                            rt.unknown_fields.add(f"{addr}.{k}")
+
+
 def parse_plan_dicts(
     plans: list[dict[str, Any]],
     plan_labels: list[str] | None = None,
@@ -662,6 +847,7 @@ def parse_plan_dicts(
     merged_before_res: list[dict[str, Any]] = []
     merged_after_res: list[dict[str, Any]] = []
     merged_refs: dict[str, dict[str, str]] = {}
+    merged_after_unknown: dict[str, dict[str, Any]] = {}
 
     # Sort plan entries by namespace before building snapshots so merging is strictly order-independent
     indexed_entries: list[tuple[str, dict[str, Any]]] = sorted(
@@ -672,12 +858,12 @@ def parse_plan_dicts(
         config_refs = _namespace_config_refs(_extract_config_refs(plan.get("configuration")), ns)
         rchanges = plan.get("resource_changes") or []
         all_changes.extend(rchanges)
+        merged_after_unknown.update(_extract_after_unknown_map(rchanges, ns))
 
         prior_root = (plan.get("prior_state") or {}).get("values", {}).get("root_module")
-        planned_root = (plan.get("planned_values") or {}).get("values", {}).get("root_module")
-        # Standard Terraform plan JSON places planned resources at planned_values.root_module
+        planned_root = (plan.get("planned_values") or {}).get("root_module")
         if planned_root is None:
-            planned_root = (plan.get("planned_values") or {}).get("root_module")
+            planned_root = (plan.get("planned_values") or {}).get("values", {}).get("root_module")
 
         before_res = _collect_module_resources(prior_root)
         if not before_res and rchanges:
@@ -693,6 +879,7 @@ def parse_plan_dicts(
 
     _build_snapshot_from_resources(merged_before_res, merged_refs, before_snap)
     _build_snapshot_from_resources(merged_after_res, merged_refs, after_snap)
+    _apply_after_unknown(after_snap, merged_after_res, merged_after_unknown, merged_refs)
 
     return ParsedPlanPair(
         before=before_snap,

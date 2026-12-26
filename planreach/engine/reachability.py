@@ -144,14 +144,64 @@ def _find_subnet_nacl(
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
 ) -> tuple[str | None, EffectiveNACL | None]:
-    """Locate the explicit NetworkACL associated with `subnet` (if any)."""
+    """Locate the explicit NetworkACL associated with `subnet` (if any).
+
+    An explicitly associated custom NACL with zero rules denies all traffic in AWS
+    via its implicit catch-all DENY, so we return it even when `nacl.rules` is empty.
+    """
     for addr, nacl in sorted(snapshot.nacls.items()):
         if subnet.address in nacl.subnet_refs or (
             subnet.subnet_id and subnet.subnet_id in nacl.subnet_refs
         ):
-            if nacl.rules and addr in nacls:
+            if addr in nacls:
                 return addr, nacls[addr]
     return None, None
+
+
+def _compute_igw_routed_public_ips(
+    rt: RouteTable,
+    subnet: Subnet,
+    snapshot: NetworkSnapshot,
+) -> IPSet:
+    """Compute exact public IPv4/IPv6 space routed via an IGW using AWS longest-prefix precedence.
+
+    Handles split equivalent routes (e.g., 0.0.0.0/1 -> igw-1 + 128.0.0.0/1 -> igw-1),
+    dual-stack IPv6 routes, and more-specific non-IGW override routes accurately.
+    """
+    entries: list[tuple[int, str, IPSet]] = []
+
+    # Implicit VPC local route always has highest precedence for VPC CIDR
+    resolved_vpc = snapshot.resolve_ref(subnet.vpc_ref)
+    if resolved_vpc and resolved_vpc in snapshot.vpcs:
+        vpc = snapshot.vpcs[resolved_vpc]
+        for local_cidr in (vpc.cidr_block, vpc.ipv6_cidr_block):
+            if local_cidr:
+                try:
+                    net = ipaddress.ip_network(local_cidr, strict=False)
+                    entries.append((net.prefixlen + 1000, "local", IPSet.from_cidr(local_cidr)))
+                except ValueError:
+                    pass
+
+    for route in rt.routes:
+        try:
+            net = ipaddress.ip_network(route.destination_cidr, strict=False)
+        except ValueError:
+            continue
+        entries.append((net.prefixlen, route.target_type, IPSet.from_cidr(route.destination_cidr)))
+
+    # Longest prefix first (most specific route wins in AWS)
+    entries.sort(key=lambda item: item[0], reverse=True)
+
+    covered = IPSet.empty()
+    igw_routed = IPSet.empty()
+    for _, target_type, r_ips in entries:
+        effective = r_ips.subtract(covered)
+        if not effective.is_empty():
+            if target_type == "igw":
+                igw_routed = igw_routed.union(effective)
+            covered = covered.union(effective)
+
+    return igw_routed.intersect(IPSet.public_internet())
 
 
 def _longest_prefix_route(rt: RouteTable | None, dest_cidr: str) -> Route | None:
@@ -208,54 +258,101 @@ def _apply_stateless_nacl_bidirectional(
     return FlowSpace(surviving)
 
 
+@dataclass
+class _SubnetInternetEval:
+    allowed_space: FlowSpace
+    reason: str
+    is_unknown: bool = False
+
+
 def _internet_to_subnet_flows(
     subnet: Subnet,
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
-) -> tuple[FlowSpace, str]:
-    """Compute effective Internet -> Subnet FlowSpace enforcing Route Table (IGW) + associated NACL."""
+) -> _SubnetInternetEval:
+    """Compute effective Internet -> Subnet FlowSpace enforcing Route Table (IGW) + associated NACL.
+
+    Returns `is_unknown=True` when routing or NACL attributes cannot be determined from the plan
+    (e.g., no associated Route Table and no VPC main Route Table modeled, or `after_unknown` values).
+    """
     rt = _find_subnet_route_table(subnet, snapshot)
     if rt is None:
-        return FlowSpace.empty(), f"No Route Table associated with `{_subnet_display_name(subnet)}`."
-
-    v4_route = _longest_prefix_route(rt, "0.0.0.0/0")
-    v6_route = _longest_prefix_route(rt, "::/0")
-
-    routed_ips = IPSet.empty()
-    route_notes: list[str] = []
-    if v4_route and v4_route.target_type == "igw":
-        routed_ips = routed_ips.union(IPSet.public_ipv4())
-        route_notes.append(f"IPv4 via IGW ({v4_route.target_ref})")
-    if v6_route and v6_route.target_type == "igw":
-        routed_ips = routed_ips.union(IPSet.public_ipv6())
-        route_notes.append(f"IPv6 via IGW ({v6_route.target_ref})")
-
-    if routed_ips.is_empty():
-        target_desc = v4_route.target_type if v4_route else "no default route"
-        return (
-            FlowSpace.empty(),
-            f"Blocked by Route Table `{rt.address}`: inbound Internet requires an IGW route (found `{target_desc}`).",
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate routing for `{_subnet_display_name(subnet)}`: no explicit "
+                f"`aws_route_table_association` or VPC main route table is modeled in this plan "
+                f"(AWS subnets without an explicit association inherit the VPC's main route table)."
+            ),
+            is_unknown=True,
         )
 
-    candidate = FlowSpace.from_rule("all", routed_ips, PortSet.all())
+    if rt.unknown_fields:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate routing for `{_subnet_display_name(subnet)}`: Route Table `{rt.address}` "
+                f"has plan-time unknown route attribute(s): {', '.join(sorted(rt.unknown_fields))}."
+            ),
+            is_unknown=True,
+        )
+
+    routed_public_ips = _compute_igw_routed_public_ips(rt, subnet, snapshot)
+    if routed_public_ips.is_empty():
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Blocked by Route Table `{rt.address}`: no public IPv4/IPv6 CIDR is routed via an "
+                f"Internet Gateway (inbound Internet requires an IGW route)."
+            ),
+            is_unknown=False,
+        )
+
+    route_notes: list[str] = []
+    if not routed_public_ips.ipv4.is_empty():
+        route_notes.append("IPv4 via IGW")
+    if not routed_public_ips.ipv6.is_empty():
+        route_notes.append("IPv6 via IGW")
+
+    candidate = FlowSpace.from_rule("all", routed_public_ips, PortSet.all())
     nacl_addr, eff_nacl = _find_subnet_nacl(subnet, snapshot, nacls)
     if eff_nacl is None:
-        return (
-            candidate,
-            f"Routed ({', '.join(route_notes)}) with default allow-all NACL.",
+        return _SubnetInternetEval(
+            allowed_space=candidate,
+            reason=f"Routed ({', '.join(route_notes)}) with no custom NACL override (AWS default allow-all NACL).",
+            is_unknown=False,
+        )
+
+    assert nacl_addr is not None
+    nacl_obj = snapshot.nacls.get(nacl_addr)
+    if nacl_obj and nacl_obj.unknown_fields:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate NACL policy for `{_subnet_display_name(subnet)}`: NACL `{nacl_addr}` "
+                f"has plan-time unknown attribute(s): {', '.join(sorted(nacl_obj.unknown_fields))}."
+            ),
+            is_unknown=True,
         )
 
     effective = _apply_stateless_nacl_bidirectional(
         candidate, eff_nacl.ingress_allow, eff_nacl.egress_allow
     )
     if effective.is_empty():
-        return (
-            FlowSpace.empty(),
-            f"Blocked by NACL `{nacl_addr}` (ingress deny or missing stateless egress return ports 1024-65535).",
+        empty_note = (
+            " (empty custom NACL enforces AWS implicit catch-all DENY)"
+            if nacl_obj and not nacl_obj.rules
+            else " (ingress deny or missing stateless egress return ports 1024-65535)"
         )
-    return (
-        effective,
-        f"Routed ({', '.join(route_notes)}) and permitted by NACL `{nacl_addr}` (forward + return).",
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=f"Blocked by custom NACL `{nacl_addr}`{empty_note}.",
+            is_unknown=False,
+        )
+    return _SubnetInternetEval(
+        allowed_space=effective,
+        reason=f"Routed ({', '.join(route_notes)}) and permitted by NACL `{nacl_addr}` (forward + return).",
+        is_unknown=False,
     )
 
 
@@ -282,6 +379,21 @@ def _check_subnet_to_subnet(
     if not same_vpc:
         src_rt = _find_subnet_route_table(src_sub, snapshot)
         dst_rt = _find_subnet_route_table(dst_sub, snapshot)
+        if src_rt is None or dst_rt is None:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate cross-VPC routing between `{_subnet_display_name(src_sub)}` and "
+                    f"`{_subnet_display_name(dst_sub)}`: missing modeled Route Table(s)."
+                ),
+            )
+        if src_rt.unknown_fields or dst_rt.unknown_fields:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason="Indeterminate cross-VPC routing: Route Table has plan-time unknown routes.",
+            )
         fwd_r = _longest_prefix_route(src_rt, dst_sub.cidr_block)
         rev_r = _longest_prefix_route(dst_rt, src_sub.cidr_block)
         if not (fwd_r and fwd_r.target_type == "peering" and rev_r and rev_r.target_type == "peering"):
@@ -301,6 +413,12 @@ def _check_subnet_to_subnet(
     src_nacl_addr, src_nacl = _find_subnet_nacl(src_sub, snapshot, nacls)
     out_query = FlowSpace.from_rule(norm_proto, dst_ips, req_ports)
     if src_nacl is not None:
+        if src_nacl_addr and snapshot.nacls.get(src_nacl_addr) and snapshot.nacls[src_nacl_addr].unknown_fields:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=f"Indeterminate source subnet NACL `{src_nacl_addr}`: plan-time unknown NACL rules.",
+            )
         out_eff = _apply_stateless_nacl_bidirectional(
             out_query, src_nacl.egress_allow, src_nacl.ingress_allow
         )
@@ -315,6 +433,12 @@ def _check_subnet_to_subnet(
     dst_nacl_addr, dst_nacl = _find_subnet_nacl(dst_sub, snapshot, nacls)
     in_query = FlowSpace.from_rule(norm_proto, src_ips, req_ports)
     if dst_nacl is not None:
+        if dst_nacl_addr and snapshot.nacls.get(dst_nacl_addr) and snapshot.nacls[dst_nacl_addr].unknown_fields:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=f"Indeterminate destination subnet NACL `{dst_nacl_addr}`: plan-time unknown NACL rules.",
+            )
         in_eff = _apply_stateless_nacl_bidirectional(
             in_query, dst_nacl.ingress_allow, dst_nacl.egress_allow
         )
@@ -390,9 +514,9 @@ def _collect_edges(
 
     # 3. Subnet layer: Internet -> Subnet (Route Table IGW + Associated NACL)
     for sub in sorted(snapshot.subnets.values(), key=lambda s: s.address):
-        sub_flows, _ = _internet_to_subnet_flows(sub, snapshot, nacls)
-        if not sub_flows.is_empty():
-            edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = sub_flows
+        sub_eval = _internet_to_subnet_flows(sub, snapshot, nacls)
+        if not sub_eval.is_unknown and not sub_eval.allowed_space.is_empty():
+            edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = sub_eval.allowed_space
 
     return edges
 
@@ -532,22 +656,28 @@ def check_path_reachability(
             else:
                 req_ips = IPSet.public_internet()
 
-            sub_allowed, sub_note = _internet_to_subnet_flows(dst_sub, snapshot, nacls)
+            sub_eval = _internet_to_subnet_flows(dst_sub, snapshot, nacls)
+            if sub_eval.is_unknown:
+                return PathCheckResult(
+                    status=ReachabilityStatus.UNKNOWN,
+                    allowed_space=FlowSpace.empty(),
+                    reason=sub_eval.reason,
+                )
             query = FlowSpace.from_rule(norm_proto, req_ips, req_ports)
-            matched = query.intersect(sub_allowed)
+            matched = query.intersect(sub_eval.allowed_space)
             if not matched.is_empty():
                 return PathCheckResult(
                     status=ReachabilityStatus.REACHABLE,
                     allowed_space=matched,
                     reason=(
                         f"Allowed from Internet to `{_subnet_display_name(dst_sub)}` on "
-                        f"`{matched.format_summary()}` ({sub_note})"
+                        f"`{matched.format_summary()}` ({sub_eval.reason})"
                     ),
                 )
             return PathCheckResult(
                 status=ReachabilityStatus.UNREACHABLE,
                 allowed_space=FlowSpace.empty(),
-                reason=f"Blocked from Internet to `{_subnet_display_name(dst_sub)}`: {sub_note}",
+                reason=f"Blocked from Internet to `{_subnet_display_name(dst_sub)}`: {sub_eval.reason}",
             )
 
         if _is_subnet_selector(src_clean, snapshot):
@@ -596,6 +726,16 @@ def check_path_reachability(
                     f"`{matched.format_summary()}` (Security Group layer)."
                 ),
             )
+        if "ingress" in dst_sg.unknown_fields or "unknown" in dst_sg.unknown_fields:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate Security Group ingress on `{_sg_display_name(dst_sg)}`: "
+                    f"Terraform `after_unknown` marks ingress attribute(s) unknown until apply "
+                    f"({', '.join(sorted(dst_sg.unknown_fields))})."
+                ),
+            )
         return PathCheckResult(
             status=ReachabilityStatus.UNREACHABLE,
             allowed_space=FlowSpace.empty(),
@@ -624,6 +764,20 @@ def check_path_reachability(
                 reason=(
                     f"Allowed from `{_sg_display_name(src_sg)}` to `{_sg_display_name(dst_sg)}` "
                     f"on `{norm_proto}:{req_ports.format()}` (Security Group layer)."
+                ),
+            )
+        if (
+            "egress" in src_sg.unknown_fields
+            or "unknown" in src_sg.unknown_fields
+            or "ingress" in dst_sg.unknown_fields
+            or "unknown" in dst_sg.unknown_fields
+        ):
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate SG-to-SG path `{_sg_display_name(src_sg)}` -> `{_sg_display_name(dst_sg)}`: "
+                    f"Terraform `after_unknown` marks egress/ingress rules unknown until apply."
                 ),
             )
         return PathCheckResult(
@@ -666,6 +820,16 @@ def check_path_reachability(
             reason=(
                 f"Allowed from CIDR `{src_clean}` to `{_sg_display_name(dst_sg)}` on "
                 f"`{matched.format_summary()}` (Security Group layer)."
+            ),
+        )
+    if "ingress" in dst_sg.unknown_fields or "unknown" in dst_sg.unknown_fields:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate Security Group ingress on `{_sg_display_name(dst_sg)}`: "
+                f"Terraform `after_unknown` marks ingress attribute(s) unknown until apply "
+                f"({', '.join(sorted(dst_sg.unknown_fields))})."
             ),
         )
     return PathCheckResult(

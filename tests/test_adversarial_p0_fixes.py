@@ -311,6 +311,255 @@ class TestAdversarialP0Fixes(unittest.TestCase):
         self.assertIn("public-a", sub_edges[0].destination)
         self.assertEqual(sub_edges[0].ports, "443")
 
+    def test_p0_6_terraform_after_unknown_ingress_fails_closed(self) -> None:
+        """Terraform after_unknown on SG ingress or standalone rule CIDR must return UNKNOWN and fail CI."""
+        # Case A: Inline SG ingress marked unknown until apply
+        plan_inline_unknown = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_security_group.dyn_db",
+                            "type": "aws_security_group",
+                            "values": {"id": "sg-dyn1", "name": "dyn-db", "ingress": [], "egress": []},
+                        }
+                    ]
+                }
+            },
+            "resource_changes": [
+                {
+                    "address": "aws_security_group.dyn_db",
+                    "type": "aws_security_group",
+                    "change": {
+                        "actions": ["create"],
+                        "before": None,
+                        "after": {"name": "dyn-db"},
+                        "after_unknown": {"id": True, "ingress": True},
+                    },
+                }
+            ],
+        }
+        inv = [
+            {
+                "name": "Dynamic DB isolation",
+                "assert": "unreachable",
+                "from": "internet",
+                "to": "sg:dyn-db",
+                "protocol": "tcp",
+                "ports": "5432",
+                "severity": "critical",
+            }
+        ]
+        rep_a = analyze_plan_dicts([plan_inline_unknown], invariants=inv)
+        self.assertTrue(rep_a.has_blocking_failures)
+        self.assertFalse(rep_a.invariant_results[0].passed)
+        self.assertEqual(rep_a.invariant_results[0].status, "unknown")
+        self.assertIn("TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE", {f.code for f in rep_a.findings})
+
+        # Case B: Standalone rule with unknown cidr_ipv4
+        plan_rule_unknown = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_security_group.dyn_db",
+                            "type": "aws_security_group",
+                            "values": {"id": "sg-dyn2", "name": "dyn-db", "ingress": [], "egress": []},
+                        },
+                        {
+                            "address": "aws_vpc_security_group_ingress_rule.dyn_cidr",
+                            "type": "aws_vpc_security_group_ingress_rule",
+                            "values": {
+                                "security_group_id": "sg-dyn2",
+                                "ip_protocol": "tcp",
+                                "from_port": 5432,
+                                "to_port": 5432,
+                                "cidr_ipv4": None,
+                            },
+                        },
+                    ]
+                }
+            },
+            "resource_changes": [
+                {
+                    "address": "aws_vpc_security_group_ingress_rule.dyn_cidr",
+                    "type": "aws_vpc_security_group_ingress_rule",
+                    "change": {
+                        "actions": ["create"],
+                        "before": None,
+                        "after": {"security_group_id": "sg-dyn2"},
+                        "after_unknown": {"cidr_ipv4": True},
+                    },
+                }
+            ],
+        }
+        rep_b = analyze_plan_dicts([plan_rule_unknown], invariants=inv)
+        self.assertTrue(rep_b.has_blocking_failures)
+        self.assertFalse(rep_b.invariant_results[0].passed)
+        self.assertEqual(rep_b.invariant_results[0].status, "unknown")
+
+    def test_p0_7_missing_route_table_returns_unknown_not_unreachable(self) -> None:
+        """Subnet without explicit route table or modeled VPC main RT inherits unknown routing -> UNKNOWN."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_vpc.main",
+                            "type": "aws_vpc",
+                            "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"},
+                        },
+                        {
+                            "address": "aws_subnet.orphan",
+                            "type": "aws_subnet",
+                            "values": {"id": "subnet-orphan", "vpc_id": "vpc-1", "cidr_block": "10.0.3.0/24", "tags": {"Name": "orphan-a"}},
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {
+                "name": "Orphan subnet unreachable from Internet",
+                "assert": "unreachable",
+                "from": "internet",
+                "to": "subnet:orphan-a",
+                "protocol": "tcp",
+                "ports": "443",
+                "severity": "critical",
+            }
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertTrue(report.has_blocking_failures)
+        self.assertFalse(report.invariant_results[0].passed)
+        self.assertEqual(report.invariant_results[0].status, "unknown")
+
+    def test_p0_8_split_igw_routes_detected_via_interval_coverage(self) -> None:
+        """Split 0.0.0.0/1 + 128.0.0.0/1 -> IGW covers all public IPv4 and fails isolation."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_vpc.main",
+                            "type": "aws_vpc",
+                            "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"},
+                        },
+                        {
+                            "address": "aws_subnet.split_pub",
+                            "type": "aws_subnet",
+                            "values": {"id": "subnet-sp", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "split-pub"}},
+                        },
+                        {
+                            "address": "aws_route_table.split_rt",
+                            "type": "aws_route_table",
+                            "values": {
+                                "id": "rtb-sp",
+                                "vpc_id": "vpc-1",
+                                "route": [
+                                    {"cidr_block": "0.0.0.0/1", "gateway_id": "igw-1"},
+                                    {"cidr_block": "128.0.0.0/1", "gateway_id": "igw-1"},
+                                ],
+                            },
+                        },
+                        {
+                            "address": "aws_route_table_association.sp_assoc",
+                            "type": "aws_route_table_association",
+                            "values": {"route_table_id": "rtb-sp", "subnet_id": "subnet-sp"},
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {
+                "name": "Split-route subnet isolated from Internet",
+                "assert": "unreachable",
+                "from": "internet",
+                "to": "subnet:split-pub",
+                "protocol": "tcp",
+                "ports": "443",
+                "severity": "critical",
+            }
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertTrue(report.has_blocking_failures)
+        self.assertFalse(report.invariant_results[0].passed)
+        self.assertEqual(report.invariant_results[0].status, "failed")
+
+    def test_p1_9_empty_custom_nacl_enforces_implicit_deny(self) -> None:
+        """An explicitly associated custom NACL with zero rules denies all traffic in AWS."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_vpc.main",
+                            "type": "aws_vpc",
+                            "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"},
+                        },
+                        {
+                            "address": "aws_subnet.locked",
+                            "type": "aws_subnet",
+                            "values": {"id": "subnet-locked", "vpc_id": "vpc-1", "cidr_block": "10.0.4.0/24", "tags": {"Name": "locked-a"}},
+                        },
+                        {
+                            "address": "aws_route_table.pub_rt",
+                            "type": "aws_route_table",
+                            "values": {
+                                "id": "rtb-pub",
+                                "vpc_id": "vpc-1",
+                                "route": [{"cidr_block": "0.0.0.0/0", "gateway_id": "igw-1"}],
+                            },
+                        },
+                        {
+                            "address": "aws_route_table_association.locked_assoc",
+                            "type": "aws_route_table_association",
+                            "values": {"route_table_id": "rtb-pub", "subnet_id": "subnet-locked"},
+                        },
+                        {
+                            "address": "aws_network_acl.empty_custom",
+                            "type": "aws_network_acl",
+                            "values": {
+                                "id": "acl-empty",
+                                "vpc_id": "vpc-1",
+                                "subnet_ids": ["subnet-locked"],
+                                "ingress": [],
+                                "egress": [],
+                            },
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {
+                "name": "Empty custom NACL blocks Internet",
+                "assert": "unreachable",
+                "from": "internet",
+                "to": "subnet:locked-a",
+                "protocol": "tcp",
+                "ports": "443",
+                "severity": "critical",
+            }
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertFalse(report.has_blocking_failures)
+        self.assertTrue(report.invariant_results[0].passed)
+        self.assertEqual(report.invariant_results[0].status, "passed")
+        # Must NOT emit Internet -> subnet:locked-a as an opened path!
+        self.assertFalse(any("locked-a" in c.destination for c in report.connectivity_changes))
+
 
 if __name__ == "__main__":
     unittest.main()

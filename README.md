@@ -85,7 +85,7 @@ jobs:
           terraform plan -out=tfplan.binary
           terraform show -json tfplan.binary > plan.json
       - name: Run PlanReach
-        uses: dim-tsoukalas/planreach@v0.1.1
+        uses: dim-tsoukalas/planreach@v0.1.2
         with:
           plan-paths: "plan.json"
           invariants: "planreach.yaml"
@@ -147,19 +147,19 @@ invariants:
 
 ---
 
-## Modeling Scope & Current Boundaries (v0.1.1)
+## Modeling Scope & Current Boundaries (v0.1.2)
 
 PlanReach is intentionally explicit about what is mathematically verified today versus what is out of scope:
 
-| Capability | Status (v0.1.1) | Details |
+| Capability | Status (v0.1.2) | Details |
 | :--- | :---: | :--- |
 | **Security Group ingress/egress** | Modeled | Exact IPv4 + IPv6 interval algebra; catches `::/0`, split equivalent CIDRs (`0.0.0.0/1 + 128.0.0.0/1`), partial public CIDRs, SG-to-SG, and `(known after apply)` expression links. |
-| **Subnet Route Tables + Associated NACLs** | Modeled | Longest-prefix matching (`igw`, `nat`, local VPC, VPC peering) + subnet-associated NACL forward & stateless ephemeral return (`1024-65535`) enforcement for `subnet:<name>` queries and diffs. |
+| **Subnet Route Tables + Associated NACLs** | Modeled | Interval-based longest-prefix routing (including split IGW routes like `0.0.0.0/1 + 128.0.0.0/1`, `nat`, local VPC, peering) + subnet-associated NACL forward/return rules (empty custom NACLs enforce AWS implicit catch-all DENY). |
 | **Ordered NACL conflicts & stateless traps** | Modeled | Full/partial shadowing, redundant rules, duplicate rule numbers, and missing ephemeral return ports. |
 | **Multi-state plan merging** | Modeled | Order-independent per-plan address namespacing with cross-state AWS ID resolution; ambiguous bare selectors fail closed (`UNKNOWN`). |
-| **Fail-closed invariants** | Modeled | 3-state reachability (`REACHABLE`, `UNREACHABLE`, `UNKNOWN`); missing or misspelled resources never silently pass isolation checks. |
+| **Fail-closed `UNKNOWN` propagation** | Modeled | 3-state reachability (`REACHABLE`, `UNREACHABLE`, `UNKNOWN`) across endpoints, Terraform `after_unknown` network attributes, and subnets missing modeled route tables. |
 | **Workload-to-subnet SG binding** | Not yet | Pure `sg:` invariants evaluate conservatively at the Security Group layer unless you also assert `subnet:<name>` invariants. |
-| **Transit Gateway, AWS Network Firewall, live console drift** | Not yet | Offline analysis of Terraform plan JSON only; dynamic CIDRs unknown at plan time are not inferred from live AWS APIs. |
+| **Transit Gateway, AWS Network Firewall, live console drift** | Not yet | Offline analysis of Terraform plan JSON only; live AWS API state is never queried. |
 
 ---
 

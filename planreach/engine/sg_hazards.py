@@ -114,8 +114,56 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
                     f"Terraform plan file(s). PlanReach preserved its rules as an external endpoint."
                 ),
                 resource=ext_ref,
-                remediation="Pass additional plan JSON files via `--plan network.json --plan app.json` to resolve cross-state security groups.",
+                remediation="Pass additional plan JSON files via `planreach diff network.json app.json` to resolve cross-state security groups.",
             )
         )
+
+    # 4. Surface Terraform plan-time `after_unknown` network attributes
+    for addr, sg in sorted(after.security_groups.items()):
+        if sg.unknown_fields:
+            findings.append(
+                Finding(
+                    code="TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE",
+                    severity=Severity.MEDIUM,
+                    title=f"Plan-time unknown Security Group rules on {addr}",
+                    detail=(
+                        f"Terraform `after_unknown` indicates policy-relevant attributes on `{addr}` "
+                        f"are not known until apply: `{', '.join(sorted(sg.unknown_fields))}`. "
+                        f"Affected invariants fail closed as UNKNOWN."
+                    ),
+                    resource=addr,
+                    remediation="Avoid computing security-critical CIDRs/rules dynamically at apply time, or re-verify after apply.",
+                )
+            )
+    for addr, rt in sorted(after.route_tables.items()):
+        if rt.unknown_fields:
+            findings.append(
+                Finding(
+                    code="TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE",
+                    severity=Severity.MEDIUM,
+                    title=f"Plan-time unknown routes on {addr}",
+                    detail=(
+                        f"Terraform `after_unknown` indicates routes on `{addr}` are not known until apply: "
+                        f"`{', '.join(sorted(rt.unknown_fields))}`. Affected subnet invariants fail closed as UNKNOWN."
+                    ),
+                    resource=addr,
+                    remediation="Make route destinations and gateway targets statically resolvable in Terraform plans.",
+                )
+            )
+    for addr, nacl in sorted(after.nacls.items()):
+        if nacl.unknown_fields:
+            findings.append(
+                Finding(
+                    code="TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE",
+                    severity=Severity.MEDIUM,
+                    title=f"Plan-time unknown NACL rules on {addr}",
+                    detail=(
+                        f"Terraform `after_unknown` indicates NACL rules on `{addr}` are not known until apply: "
+                        f"`{', '.join(sorted(nacl.unknown_fields))}`."
+                    ),
+                    resource=addr,
+                    remediation="Make NACL rule actions, CIDRs, and ports statically resolvable at plan time.",
+                )
+            )
 
     return findings

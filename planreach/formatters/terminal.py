@@ -66,13 +66,18 @@ def render_terminal(report: PlanReachReport) -> str:
 
     if report.connectivity_changes:
         diff_table = Table(title="Effective Connectivity Diff (Before -> After)", show_lines=False)
-        diff_table.add_column("Change", style="bold", width=9)
+        diff_table.add_column("Change", style="bold", width=14)
         diff_table.add_column("Source")
         diff_table.add_column("Destination")
         diff_table.add_column("Proto", width=7)
         diff_table.add_column("Ports", width=16)
         for ch in report.connectivity_changes:
-            tag = "[yellow]OPENED[/yellow]" if ch.change_type == "OPENED" else "[bold red]REMOVED[/bold red]"
+            if ch.change_type == "OPENED":
+                tag = "[yellow]OPENED[/yellow]"
+            elif ch.change_type == "INDETERMINATE":
+                tag = "[bold yellow]INDETERMINATE[/bold yellow]"
+            else:
+                tag = "[bold red]REMOVED[/bold red]"
             diff_table.add_row(tag, ch.source, ch.destination, ch.protocol, ch.ports)
         console.print(diff_table)
 

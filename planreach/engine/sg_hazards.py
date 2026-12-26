@@ -124,7 +124,7 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
             findings.append(
                 Finding(
                     code="TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE",
-                    severity=Severity.MEDIUM,
+                    severity=Severity.HIGH,
                     title=f"Plan-time unknown Security Group rules on {addr}",
                     detail=(
                         f"Terraform `after_unknown` indicates policy-relevant attributes on `{addr}` "
@@ -140,7 +140,7 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
             findings.append(
                 Finding(
                     code="TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE",
-                    severity=Severity.MEDIUM,
+                    severity=Severity.HIGH,
                     title=f"Plan-time unknown routes on {addr}",
                     detail=(
                         f"Terraform `after_unknown` indicates routes on `{addr}` are not known until apply: "
@@ -155,7 +155,7 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
             findings.append(
                 Finding(
                     code="TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE",
-                    severity=Severity.MEDIUM,
+                    severity=Severity.HIGH,
                     title=f"Plan-time unknown NACL rules on {addr}",
                     detail=(
                         f"Terraform `after_unknown` indicates NACL rules on `{addr}` are not known until apply: "

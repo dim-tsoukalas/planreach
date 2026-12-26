@@ -76,33 +76,45 @@ def _sg_public_internet_flows(sg: SecurityGroup) -> FlowSpace:
 
 
 def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
-    """Compute effective stateful FlowSpace allowed from src_sg -> dst_sg."""
+    """Compute effective stateful FlowSpace allowed from src_sg -> dst_sg, preserving IPv4/IPv6 families.
+
+    Address-family rules in AWS Security Groups are strictly separated:
+      - IPv4 CIDR rules (`0.0.0.0/0`, VPC CIDRs) only match IPv4 (`IPSet.any_ipv4()`).
+      - IPv6 CIDR rules (`::/0`, VPC IPv6 CIDRs) only match IPv6 (`IPSet.any_ipv6()`).
+      - SG-ID references (`referenced_security_group_id` / `self`) match both IPv4 and IPv6 (`IPSet.any_all()`).
+    """
     src_egress = FlowSpace.empty()
     for rule in src_sg.rules:
         if rule.direction != "egress":
             continue
-        matches_dst = (
-            (rule.referenced_sg_ref == dst_sg.address)
-            or (rule.self_ref and src_sg.address == dst_sg.address)
-            or bool(rule.cidr_blocks)
-            or bool(rule.ipv6_cidr_blocks)
-        )
-        if not matches_dst:
-            continue
         ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-        src_egress = src_egress.union(FlowSpace.from_rule(rule.protocol, IPSet.any_ipv4(), ports))
+        family = IPSet.empty()
+        if (rule.referenced_sg_ref == dst_sg.address) or (
+            rule.self_ref and src_sg.address == dst_sg.address
+        ):
+            family = IPSet.any_all()
+        else:
+            if rule.cidr_blocks:
+                family = family.union(IPSet.any_ipv4())
+            if rule.ipv6_cidr_blocks:
+                family = family.union(IPSet.any_ipv6())
+        if not family.is_empty():
+            src_egress = src_egress.union(FlowSpace.from_rule(rule.protocol, family, ports))
 
     if src_egress.is_empty():
         return FlowSpace.empty()
 
     dst_ingress = FlowSpace.empty()
-    # Combine CIDR ingress first so split CIDRs covering 0.0.0.0/0 or ::/0 also match
+    # Combine CIDR ingress first so split CIDRs covering 0.0.0.0/0 or ::/0 preserve their exact IP family
     dst_cidr_ingress = _sg_cidr_flows(dst_sg, "ingress")
     for rect in dst_cidr_ingress.rects:
-        if rect.ips.contains_internet():
-            dst_ingress = dst_ingress.union(
-                FlowSpace.from_rule(rect.protocol, IPSet.any_ipv4(), rect.ports)
-            )
+        family = IPSet.empty()
+        if rect.ips.ipv4 == IPSet.any_ipv4().ipv4:
+            family = family.union(IPSet.any_ipv4())
+        if rect.ips.ipv6 == IPSet.any_ipv6().ipv6:
+            family = family.union(IPSet.any_ipv6())
+        if not family.is_empty():
+            dst_ingress = dst_ingress.union(FlowSpace.from_rule(rect.protocol, family, rect.ports))
 
     for rule in dst_sg.rules:
         if rule.direction != "ingress":
@@ -114,7 +126,7 @@ def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
         if not matches_src:
             continue
         ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-        dst_ingress = dst_ingress.union(FlowSpace.from_rule(rule.protocol, IPSet.any_ipv4(), ports))
+        dst_ingress = dst_ingress.union(FlowSpace.from_rule(rule.protocol, IPSet.any_all(), ports))
 
     return src_egress.intersect(dst_ingress)
 
@@ -428,6 +440,8 @@ def _check_subnet_to_subnet(
                 allowed_space=FlowSpace.empty(),
                 reason=f"Blocked by source subnet NACL `{src_nacl_addr}` (egress or return ingress).",
             )
+    else:
+        out_eff = out_query
 
     # Check destination subnet NACL ingress (from src_ips) & return egress (to src_ips)
     dst_nacl_addr, dst_nacl = _find_subnet_nacl(dst_sub, snapshot, nacls)
@@ -448,9 +462,38 @@ def _check_subnet_to_subnet(
                 allowed_space=FlowSpace.empty(),
                 reason=f"Blocked by destination subnet NACL `{dst_nacl_addr}` (ingress or return egress).",
             )
-        allowed = in_eff
     else:
-        allowed = in_query
+        in_eff = in_query
+
+    # Intersect surviving (protocol, port) sets across BOTH source egress and destination ingress
+    # so R(A, B, P1 U P2) == R(A, B, P1) v R(A, B, P2) holds exactly!
+    src_ports_by_proto: dict[str, PortSet] = {}
+    for rect in out_eff.rects:
+        src_ports_by_proto[rect.protocol] = (
+            src_ports_by_proto[rect.protocol].union(rect.ports)
+            if rect.protocol in src_ports_by_proto
+            else rect.ports
+        )
+
+    common_rects: list[FlowRect] = []
+    for rect in in_eff.rects:
+        src_p = src_ports_by_proto.get(rect.protocol)
+        if src_p is None:
+            continue
+        common_p = rect.ports.intersect(src_p)
+        if not common_p.is_empty():
+            common_rects.append(FlowRect(rect.protocol, rect.ips, common_p))
+
+    allowed = FlowSpace(common_rects)
+    if allowed.is_empty():
+        return PathCheckResult(
+            status=ReachabilityStatus.UNREACHABLE,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Blocked: no common protocol/port permitted by both source NACL "
+                f"`{src_nacl_addr or 'default'}` and destination NACL `{dst_nacl_addr or 'default'}`."
+            ),
+        )
 
     route_kind = "VPC local route" if same_vpc else "VPC peering route"
     return PathCheckResult(
@@ -458,7 +501,7 @@ def _check_subnet_to_subnet(
         allowed_space=allowed,
         reason=(
             f"Allowed from `{_subnet_display_name(src_sub)}` to `{_subnet_display_name(dst_sub)}` "
-            f"on `{norm_proto}:{req_ports.format()}` via {route_kind} and associated NACLs."
+            f"on `{allowed.format_summary()}` via {route_kind} and associated NACLs."
         ),
     )
 
@@ -536,13 +579,45 @@ def _format_endpoint(key: str, before: NetworkSnapshot, after: NetworkSnapshot) 
     return key
 
 
+def _edge_is_indeterminate_in_after(
+    src_key: str,
+    dst_key: str,
+    after: NetworkSnapshot,
+    after_nacls: dict[str, EffectiveNACL],
+) -> str | None:
+    """Return a reason string if planned ('after') rules governing (src_key -> dst_key) are unknown."""
+    if dst_key.startswith("subnet::"):
+        addr = dst_key[len("subnet::") :]
+        sub = after.subnets.get(addr)
+        if sub is not None:
+            sub_eval = _internet_to_subnet_flows(sub, after, after_nacls)
+            if sub_eval.is_unknown:
+                return sub_eval.reason
+        return None
+
+    dst_sg = after.security_groups.get(dst_key)
+    if dst_sg and ("ingress" in dst_sg.unknown_fields or "unknown" in dst_sg.unknown_fields):
+        return (
+            f"Cannot confirm removal: Terraform `after_unknown` marks ingress on `{dst_sg.address}` "
+            f"unknown until apply ({', '.join(sorted(dst_sg.unknown_fields))})."
+        )
+    if src_key != INTERNET_LABEL and src_key in after.security_groups:
+        src_sg = after.security_groups[src_key]
+        if "egress" in src_sg.unknown_fields or "unknown" in src_sg.unknown_fields:
+            return (
+                f"Cannot confirm removal: Terraform `after_unknown` marks egress on `{src_sg.address}` "
+                f"unknown until apply ({', '.join(sorted(src_sg.unknown_fields))})."
+            )
+    return None
+
+
 def compute_connectivity_diff(
     before: NetworkSnapshot,
     after: NetworkSnapshot,
     before_nacls: dict[str, EffectiveNACL],
     after_nacls: dict[str, EffectiveNACL],
 ) -> list[ConnectivityChange]:
-    """Compute exact before-vs-after connectivity diff (OPENED and REMOVED flows)."""
+    """Compute exact before-vs-after connectivity diff (OPENED, REMOVED, and INDETERMINATE flows)."""
     before_edges = _collect_edges(before, before_nacls)
     after_edges = _collect_edges(after, after_nacls)
 
@@ -576,19 +651,36 @@ def compute_connectivity_diff(
                 )
 
         if not removed.is_empty():
-            sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
-            for proto, port_summary in _group_by_protocol(removed):
-                changes.append(
-                    ConnectivityChange(
-                        change_type="REMOVED",
-                        source=src_disp,
-                        destination=dst_disp,
-                        protocol=proto,
-                        ports=port_summary,
-                        reason=f"Existing {layer_hint} rule removed or narrowed in plan",
-                        severity=sev,
+            indeterminate_reason = _edge_is_indeterminate_in_after(
+                src_key, dst_key, after, after_nacls
+            )
+            if indeterminate_reason is not None:
+                for proto, port_summary in _group_by_protocol(removed):
+                    changes.append(
+                        ConnectivityChange(
+                            change_type="INDETERMINATE",
+                            source=src_disp,
+                            destination=dst_disp,
+                            protocol=proto,
+                            ports=port_summary,
+                            reason=indeterminate_reason,
+                            severity=Severity.HIGH,
+                        )
                     )
-                )
+            else:
+                sev = Severity.HIGH if src_key != INTERNET_LABEL else Severity.INFO
+                for proto, port_summary in _group_by_protocol(removed):
+                    changes.append(
+                        ConnectivityChange(
+                            change_type="REMOVED",
+                            source=src_disp,
+                            destination=dst_disp,
+                            protocol=proto,
+                            ports=port_summary,
+                            reason=f"Existing {layer_hint} rule removed or narrowed in plan",
+                            severity=sev,
+                        )
+                    )
 
     return changes
 
@@ -754,7 +846,7 @@ def check_path_reachability(
     )
     src_sg, src_sg_err = snapshot.resolve_security_group(src_clean)
     if src_sg is not None:
-        query = FlowSpace.from_rule(norm_proto, IPSet.any_ipv4(), req_ports)
+        query = FlowSpace.from_rule(norm_proto, IPSet.any_all(), req_ports)
         allowed = _sg_to_sg_flows(src_sg, dst_sg)
         matched = query.intersect(allowed)
         if not matched.is_empty():

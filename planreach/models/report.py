@@ -54,7 +54,7 @@ class Finding:
 
 @dataclass
 class ConnectivityChange:
-    change_type: str  # "OPENED" or "REMOVED"
+    change_type: str  # "OPENED", "REMOVED", or "INDETERMINATE"
     source: str
     destination: str
     protocol: str

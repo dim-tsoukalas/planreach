@@ -560,6 +560,201 @@ class TestAdversarialP0Fixes(unittest.TestCase):
         # Must NOT emit Internet -> subnet:locked-a as an opened path!
         self.assertFalse(any("locked-a" in c.destination for c in report.connectivity_changes))
 
+    def test_p0_10_contradictory_multi_port_nacl_reachability(self) -> None:
+        """Source NACL allows TCP 80; Destination NACL allows TCP 443 -> TCP 80,443 MUST be BLOCKED."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_vpc.main", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+                        {"address": "aws_subnet.src", "type": "aws_subnet", "values": {"id": "subnet-src", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "src-sub"}}},
+                        {"address": "aws_subnet.dst", "type": "aws_subnet", "values": {"id": "subnet-dst", "vpc_id": "vpc-1", "cidr_block": "10.0.2.0/24", "tags": {"Name": "dst-sub"}}},
+                        {
+                            "address": "aws_network_acl.src_nacl",
+                            "type": "aws_network_acl",
+                            "values": {
+                                "id": "acl-src",
+                                "vpc_id": "vpc-1",
+                                "subnet_ids": ["subnet-src"],
+                                "egress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.2.0/24", "from_port": 80, "to_port": 80}],
+                                "ingress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.2.0/24", "from_port": 1024, "to_port": 65535}],
+                            },
+                        },
+                        {
+                            "address": "aws_network_acl.dst_nacl",
+                            "type": "aws_network_acl",
+                            "values": {
+                                "id": "acl-dst",
+                                "vpc_id": "vpc-1",
+                                "subnet_ids": ["subnet-dst"],
+                                "ingress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.1.0/24", "from_port": 443, "to_port": 443}],
+                                "egress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.1.0/24", "from_port": 1024, "to_port": 65535}],
+                            },
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {"name": "Port 80 blocked", "assert": "unreachable", "from": "subnet:src-sub", "to": "subnet:dst-sub", "protocol": "tcp", "ports": "80"},
+            {"name": "Port 443 blocked", "assert": "unreachable", "from": "subnet:src-sub", "to": "subnet:dst-sub", "protocol": "tcp", "ports": "443"},
+            {"name": "Combined 80,443 MUST also be blocked", "assert": "unreachable", "from": "subnet:src-sub", "to": "subnet:dst-sub", "protocol": "tcp", "ports": "80,443"},
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertFalse(report.has_blocking_failures)
+        self.assertTrue(all(r.passed for r in report.invariant_results))
+
+    def test_p0_11_sg_to_sg_ipv4_ipv6_family_mismatch(self) -> None:
+        """Client egress ::/0:5432 vs DB ingress 0.0.0.0/0:5432 have no common IP family -> BLOCKED."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_security_group.client", "type": "aws_security_group", "values": {"id": "sg-cli", "name": "client", "ingress": [], "egress": []}},
+                        {"address": "aws_security_group.db_v4", "type": "aws_security_group", "values": {"id": "sg-db4", "name": "db-v4", "ingress": [], "egress": []}},
+                        {"address": "aws_security_group.db_v6", "type": "aws_security_group", "values": {"id": "sg-db6", "name": "db-v6", "ingress": [], "egress": []}},
+                        {
+                            "address": "aws_vpc_security_group_egress_rule.client_v6_only",
+                            "type": "aws_vpc_security_group_egress_rule",
+                            "values": {"security_group_id": "sg-cli", "ip_protocol": "tcp", "from_port": 5432, "to_port": 5432, "cidr_ipv6": "::/0"},
+                        },
+                        {
+                            "address": "aws_vpc_security_group_ingress_rule.db4_v4_only",
+                            "type": "aws_vpc_security_group_ingress_rule",
+                            "values": {"security_group_id": "sg-db4", "ip_protocol": "tcp", "from_port": 5432, "to_port": 5432, "cidr_ipv4": "0.0.0.0/0"},
+                        },
+                        {
+                            "address": "aws_vpc_security_group_ingress_rule.db6_v6_only",
+                            "type": "aws_vpc_security_group_ingress_rule",
+                            "values": {"security_group_id": "sg-db6", "ip_protocol": "tcp", "from_port": 5432, "to_port": 5432, "cidr_ipv6": "::/0"},
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {"name": "IPv6 egress cannot reach IPv4-only ingress", "assert": "unreachable", "from": "sg:client", "to": "sg:db-v4", "protocol": "tcp", "ports": "5432"},
+            {"name": "IPv6 egress reaches IPv6 ingress", "assert": "reachable", "from": "sg:client", "to": "sg:db-v6", "protocol": "tcp", "ports": "5432"},
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertFalse(report.has_blocking_failures)
+        self.assertTrue(all(r.passed for r in report.invariant_results))
+
+    def test_p1_12_unknown_future_connectivity_emits_indeterminate_not_removed(self) -> None:
+        """Existing public 5432 becoming after_unknown MUST emit INDETERMINATE (never REMOVED) and HIGH finding."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {
+                "values": {
+                    "root_module": {
+                        "resources": [
+                            {
+                                "address": "aws_security_group.prod_db",
+                                "type": "aws_security_group",
+                                "values": {
+                                    "id": "sg-db",
+                                    "name": "prod-db",
+                                    "ingress": [{"protocol": "tcp", "from_port": 5432, "to_port": 5432, "cidr_blocks": ["0.0.0.0/0"]}],
+                                    "egress": [],
+                                },
+                            }
+                        ]
+                    }
+                }
+            },
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_security_group.prod_db",
+                            "type": "aws_security_group",
+                            "values": {"id": "sg-db", "name": "prod-db", "ingress": [], "egress": []},
+                        }
+                    ]
+                }
+            },
+            "resource_changes": [
+                {
+                    "address": "aws_security_group.prod_db",
+                    "type": "aws_security_group",
+                    "change": {
+                        "actions": ["update"],
+                        "before": {"name": "prod-db"},
+                        "after": {"name": "prod-db"},
+                        "after_unknown": {"ingress": True},
+                    },
+                }
+            ],
+        }
+        report = analyze_plan_dicts([plan])
+        change_types = {c.change_type for c in report.connectivity_changes}
+        self.assertIn("INDETERMINATE", change_types)
+        self.assertNotIn("REMOVED", change_types)
+        self.assertEqual(report.stats["removed_paths"], 0)
+        self.assertEqual(report.stats["indeterminate_paths"], 1)
+        # Finding must be HIGH so `planreach diff --fail-on-high` fails even without invariants
+        unknown_findings = [f for f in report.findings if f.code == "TERRAFORM_UNKNOWN_NETWORK_ATTRIBUTE"]
+        self.assertTrue(len(unknown_findings) == 1)
+        self.assertEqual(unknown_findings[0].severity.value, "high")
+
+    def test_property_disjunction_over_ports(self) -> None:
+        """Algebraic property: R(A, B, P1 U P2) == R(A, B, P1) v R(A, B, P2) across NACL port pairs."""
+        from planreach.engine.nacl_conflicts import analyze_all_nacls
+        from planreach.engine.reachability import check_path_reachability
+        from planreach.parsers.terraform_aws import parse_plan_dicts
+
+        port_configs = [
+            (80, 80, 443, 443),      # disjoint
+            (80, 90, 85, 95),        # overlapping
+            (8000, 8080, 9000, 9090),  # disjoint ranges
+            (443, 443, 443, 443),    # identical
+        ]
+        probe_pairs = [("80", "443"), ("80", "85"), ("8080", "9000"), ("22", "443")]
+
+        for s_lo, s_hi, d_lo, d_hi in port_configs:
+            plan = {
+                "format_version": "1.2",
+                "prior_state": {"values": {"root_module": {"resources": []}}},
+                "planned_values": {
+                    "root_module": {
+                        "resources": [
+                            {"address": "aws_vpc.v", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+                            {"address": "aws_subnet.a", "type": "aws_subnet", "values": {"id": "sub-a", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "sub-a"}}},
+                            {"address": "aws_subnet.b", "type": "aws_subnet", "values": {"id": "sub-b", "vpc_id": "vpc-1", "cidr_block": "10.0.2.0/24", "tags": {"Name": "sub-b"}}},
+                            {
+                                "address": "aws_network_acl.na",
+                                "type": "aws_network_acl",
+                                "values": {
+                                    "id": "acl-a", "vpc_id": "vpc-1", "subnet_ids": ["sub-a"],
+                                    "egress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.2.0/24", "from_port": s_lo, "to_port": s_hi}],
+                                    "ingress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.2.0/24", "from_port": 1024, "to_port": 65535}],
+                                },
+                            },
+                            {
+                                "address": "aws_network_acl.nb",
+                                "type": "aws_network_acl",
+                                "values": {
+                                    "id": "acl-b", "vpc_id": "vpc-1", "subnet_ids": ["sub-b"],
+                                    "ingress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.1.0/24", "from_port": d_lo, "to_port": d_hi}],
+                                    "egress": [{"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "10.0.1.0/24", "from_port": 1024, "to_port": 65535}],
+                                },
+                            },
+                        ]
+                    }
+                },
+            }
+            parsed = parse_plan_dicts([plan])
+            nacls, _ = analyze_all_nacls(parsed.after)
+            for p1, p2 in probe_pairs:
+                r1 = check_path_reachability(parsed.after, nacls, "subnet:sub-a", "subnet:sub-b", "tcp", p1).reachable
+                r2 = check_path_reachability(parsed.after, nacls, "subnet:sub-a", "subnet:sub-b", "tcp", p2).reachable
+                r_union = check_path_reachability(parsed.after, nacls, "subnet:sub-a", "subnet:sub-b", "tcp", f"{p1},{p2}").reachable
+                self.assertEqual(r_union, r1 or r2, f"Disjunction failed for ({s_lo}-{s_hi}, {d_lo}-{d_hi}) probes {p1},{p2}")
+
 
 if __name__ == "__main__":
     unittest.main()

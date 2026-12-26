@@ -40,12 +40,15 @@ def render_markdown(report: PlanReachReport, include_cta: bool = True) -> str:
 
     opened_n = report.stats.get("opened_paths", 0)
     removed_n = report.stats.get("removed_paths", 0)
-    conn_status = _status_badge(ok=True, warn=(opened_n > 0 or removed_n > 0))
-    conn_summary = (
-        f"+{opened_n} opened path(s), -{removed_n} removed path(s)"
-        if (opened_n or removed_n)
-        else "No effective connectivity changes"
-    )
+    indet_n = report.stats.get("indeterminate_paths", 0)
+    conn_status = _status_badge(ok=True, warn=(opened_n > 0 or removed_n > 0 or indet_n > 0))
+    if opened_n or removed_n or indet_n:
+        parts = [f"+{opened_n} opened path(s)", f"-{removed_n} removed path(s)"]
+        if indet_n:
+            parts.append(f"?{indet_n} indeterminate path(s)")
+        conn_summary = ", ".join(parts)
+    else:
+        conn_summary = "No effective connectivity changes"
     lines.append(f"| **{conn_status}** | Connectivity Diff | {conn_summary} |")
 
     conf_status = _status_badge(

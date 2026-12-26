@@ -811,6 +811,87 @@ class TestAdversarialP0Fixes(unittest.TestCase):
         self.assertTrue(report.invariant_results[0].passed)
         self.assertIn("ephemeral return port", report.invariant_results[0].detail.lower())
 
+    def test_p0_14_protocol_typo_fails_closed_as_unknown(self) -> None:
+        """A typo like `protocol: tpc` must never silently pass an unreachable invariant."""
+        plan = _sg_plan(
+            "sg-app",
+            "prod-app",
+            [{"ip_protocol": "tcp", "from_port": 8443, "to_port": 8443, "cidr_ipv4": "0.0.0.0/0"}],
+        )
+        invariants = [
+            {
+                "name": "Typo protocol invariant",
+                "assert": "unreachable",
+                "from": "internet",
+                "to": "sg:prod-app",
+                "protocol": "tpc",
+                "ports": "8443",
+                "severity": "critical",
+            }
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertTrue(report.has_blocking_failures)
+        self.assertFalse(report.invariant_results[0].passed)
+        self.assertEqual(report.invariant_results[0].status, "unknown")
+        self.assertIn("tpc", report.invariant_results[0].detail.lower())
+
+    def test_p0_15_empty_json_plan_rejected_with_error_and_exit_code_4(self) -> None:
+        """An empty `{}` JSON file must fail validation and exit with distinct code 4 in CLI."""
+        import tempfile
+        from pathlib import Path
+        from planreach.cli import main as cli_main
+        from planreach.parsers.terraform_aws import InvalidTerraformPlanError
+
+        with self.assertRaises(InvalidTerraformPlanError):
+            analyze_plan_dicts([{}])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            empty_plan = Path(tmpdir) / "empty.json"
+            empty_plan.write_text("{}", encoding="utf-8")
+            rc = cli_main(["diff", str(empty_plan), "--fail-on-high"])
+            self.assertEqual(rc, 4)
+
+    def test_p1_16_restricted_outbound_cidr_returns_unknown_without_workload_bindings(self) -> None:
+        """SG-A egress 443 to 192.0.2.1/32 -> SG-B ingress 443 from 0.0.0.0/0 must return UNKNOWN (not REACHABLE)."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_security_group.a", "type": "aws_security_group", "values": {"id": "sg-a", "name": "sg-a", "ingress": [], "egress": []}},
+                        {"address": "aws_security_group.b", "type": "aws_security_group", "values": {"id": "sg-b", "name": "sg-b", "ingress": [], "egress": []}},
+                        {
+                            "address": "aws_vpc_security_group_egress_rule.a_out",
+                            "type": "aws_vpc_security_group_egress_rule",
+                            "values": {"security_group_id": "sg-a", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": "192.0.2.1/32"},
+                        },
+                        {
+                            "address": "aws_vpc_security_group_ingress_rule.b_in",
+                            "type": "aws_vpc_security_group_ingress_rule",
+                            "values": {"security_group_id": "sg-b", "ip_protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": "0.0.0.0/0"},
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {
+                "name": "SG-A reaches SG-B on 443",
+                "assert": "reachable",
+                "from": "sg:sg-a",
+                "to": "sg:sg-b",
+                "protocol": "tcp",
+                "ports": "443",
+                "severity": "critical",
+            }
+        ]
+        report = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertTrue(report.has_blocking_failures)
+        self.assertFalse(report.invariant_results[0].passed)
+        self.assertEqual(report.invariant_results[0].status, "unknown")
+        self.assertIn("restricted cidr", report.invariant_results[0].detail.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,26 @@ _AWS_PROTO_NUM_MAP: dict[str, str] = {
     "icmpv6": "icmpv6",
 }
 
+VALID_QUERY_PROTOCOLS: frozenset[str] = frozenset({*_AWS_PROTO_NUM_MAP.keys(), "*"})
+
+
+def validate_query_protocol(proto: str | int | None) -> tuple[str | None, str | None]:
+    """Strictly validate user-supplied protocol identifiers (invariants / CLI queries).
+
+    Returns `(normalized_protocol, None)` if valid, or `(None, error_message)` on typos like 'tpc'.
+    """
+    if proto is None:
+        return "all", None
+    raw = str(proto).strip().lower()
+    if raw == "":
+        return "all", None
+    if raw not in VALID_QUERY_PROTOCOLS:
+        return (
+            None,
+            f"Unsupported or misspelled protocol `{proto}` (expected one of: tcp, udp, icmp, icmpv6, all, -1, 6, 17, 1, 58).",
+        )
+    return normalize_protocol(raw), None
+
 
 def normalize_protocol(proto: str | int | None) -> str:
     """Normalize AWS/Terraform protocol identifiers to a canonical string."""

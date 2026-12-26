@@ -14,7 +14,7 @@ from planreach.engine.reachability import check_path_reachability
 from planreach.formatters import render_json, render_markdown, render_terminal
 from planreach.mcp_server import run_stdio_server
 from planreach.models.report import ReachabilityStatus, Severity
-from planreach.parsers.terraform_aws import load_terraform_plans
+from planreach.parsers.terraform_aws import InvalidTerraformPlanError, load_terraform_plans
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -99,7 +99,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "check":
-        parsed = load_terraform_plans(args.plans)
+        try:
+            parsed = load_terraform_plans(args.plans)
+        except (InvalidTerraformPlanError, FileNotFoundError, json.JSONDecodeError, ValueError) as exc:
+            sys.stderr.write(f"PlanReach input error: {exc}\n")
+            return 4
         after_nacls, _ = analyze_all_nacls(parsed.after)
         res = check_path_reachability(
             parsed.after,
@@ -139,7 +143,11 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     if args.command == "diff":
-        report = analyze_plan_files(plan_paths=args.plans, invariants_path=args.invariants)
+        try:
+            report = analyze_plan_files(plan_paths=args.plans, invariants_path=args.invariants)
+        except (InvalidTerraformPlanError, FileNotFoundError, json.JSONDecodeError, ValueError) as exc:
+            sys.stderr.write(f"PlanReach input error: {exc}\n")
+            return 4
         if args.format == "markdown":
             rendered = render_markdown(report, include_cta=not args.no_cta)
         elif args.format == "json":

@@ -16,7 +16,14 @@ import ipaddress
 from dataclasses import dataclass
 
 from planreach.engine.nacl_conflicts import EffectiveNACL
-from planreach.models.flow import FlowRect, FlowSpace, IPSet, PortSet, normalize_protocol
+from planreach.models.flow import (
+    FlowRect,
+    FlowSpace,
+    IPSet,
+    PortSet,
+    normalize_protocol,
+    validate_query_protocol,
+)
 from planreach.models.network import NetworkSnapshot, Route, RouteTable, SecurityGroup, Subnet
 from planreach.models.report import ConnectivityChange, ReachabilityStatus, Severity
 
@@ -75,60 +82,162 @@ def _sg_public_internet_flows(sg: SecurityGroup) -> FlowSpace:
     return ingress.intersect(pub_mask)
 
 
-def _sg_to_sg_flows(src_sg: SecurityGroup, dst_sg: SecurityGroup) -> FlowSpace:
-    """Compute effective stateful FlowSpace allowed from src_sg -> dst_sg, preserving IPv4/IPv6 families.
+@dataclass
+class _SGToSGEval:
+    definite_flows: FlowSpace
+    uncertain_flows: FlowSpace
+    uncertain_reason: str = ""
 
-    Address-family rules in AWS Security Groups are strictly separated:
-      - IPv4 CIDR rules (`0.0.0.0/0`, VPC CIDRs) only match IPv4 (`IPSet.any_ipv4()`).
-      - IPv6 CIDR rules (`::/0`, VPC IPv6 CIDRs) only match IPv6 (`IPSet.any_ipv6()`).
-      - SG-ID references (`referenced_security_group_id` / `self`) match both IPv4 and IPv6 (`IPSet.any_all()`).
+
+def _vpc_cidr_ipset(sg: SecurityGroup, snapshot: NetworkSnapshot | None) -> IPSet | None:
+    """Return the IPSet of the SG's VPC CIDR(s) if modeled, else None."""
+    if snapshot is None or not sg.vpc_ref:
+        return None
+    resolved_vpc = snapshot.resolve_ref(sg.vpc_ref)
+    if not resolved_vpc or resolved_vpc not in snapshot.vpcs:
+        return None
+    vpc = snapshot.vpcs[resolved_vpc]
+    cidrs = [c for c in (vpc.cidr_block, vpc.ipv6_cidr_block) if c]
+    if not cidrs:
+        return None
+    return IPSet.from_cidrs(cidrs)
+
+
+def _sg_to_sg_eval(
+    src_sg: SecurityGroup,
+    dst_sg: SecurityGroup,
+    snapshot: NetworkSnapshot | None = None,
+) -> _SGToSGEval:
+    """Evaluate stateful SG-to-SG flows preserving IPv4/IPv6 families and restricted-CIDR uncertainty.
+
+    - Definite matches: SG-ID references (`referenced_security_group_id`/`self`), full-family
+      CIDR coverage (`0.0.0.0/0` or `::/0`, including split equivalents), or full peer VPC CIDR.
+    - Restricted CIDRs (e.g., `192.0.2.1/32` or a sub-CIDR without workload IP bindings):
+      - If the peer's VPC CIDR is modeled and disjoint, cannot reach the peer inside that VPC.
+      - Otherwise recorded in `uncertain_flows` so queries return `UNKNOWN` instead of overconfidently
+        claiming `REACHABLE`.
     """
-    src_egress = FlowSpace.empty()
+    dst_vpc_ips = _vpc_cidr_ipset(dst_sg, snapshot)
+    src_vpc_ips = _vpc_cidr_ipset(src_sg, snapshot)
+
+    src_def = FlowSpace.empty()
+    src_unc = FlowSpace.empty()
+    restricted_notes: list[str] = []
+
+    # 1. Explicit SG-ID / self egress rules (definite for both IPv4 & IPv6)
     for rule in src_sg.rules:
         if rule.direction != "egress":
             continue
-        ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-        family = IPSet.empty()
         if (rule.referenced_sg_ref == dst_sg.address) or (
             rule.self_ref and src_sg.address == dst_sg.address
         ):
-            family = IPSet.any_all()
-        else:
-            if rule.cidr_blocks:
-                family = family.union(IPSet.any_ipv4())
-            if rule.ipv6_cidr_blocks:
-                family = family.union(IPSet.any_ipv6())
-        if not family.is_empty():
-            src_egress = src_egress.union(FlowSpace.from_rule(rule.protocol, family, ports))
+            ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
+            src_def = src_def.union(FlowSpace.from_rule(rule.protocol, IPSet.any_all(), ports))
 
-    if src_egress.is_empty():
-        return FlowSpace.empty()
+    # 2. CIDR egress rules (evaluate exact union per protocol/port)
+    src_cidr_egress = _sg_cidr_flows(src_sg, "egress")
+    for rect in src_cidr_egress.rects:
+        def_fam = IPSet.empty()
+        unc_fam = IPSet.empty()
 
-    dst_ingress = FlowSpace.empty()
-    # Combine CIDR ingress first so split CIDRs covering 0.0.0.0/0 or ::/0 preserve their exact IP family
-    dst_cidr_ingress = _sg_cidr_flows(dst_sg, "ingress")
-    for rect in dst_cidr_ingress.rects:
-        family = IPSet.empty()
-        if rect.ips.ipv4 == IPSet.any_ipv4().ipv4:
-            family = family.union(IPSet.any_ipv4())
-        if rect.ips.ipv6 == IPSet.any_ipv6().ipv6:
-            family = family.union(IPSet.any_ipv6())
-        if not family.is_empty():
-            dst_ingress = dst_ingress.union(FlowSpace.from_rule(rect.protocol, family, rect.ports))
+        # IPv4 coverage check
+        if not rect.ips.ipv4.is_empty():
+            v4_all = rect.ips.ipv4 == IPSet.any_ipv4().ipv4
+            v4_covers_vpc = bool(
+                dst_vpc_ips and not dst_vpc_ips.ipv4.is_empty() and dst_vpc_ips.ipv4.is_subset(rect.ips.ipv4)
+            )
+            if v4_all or v4_covers_vpc:
+                def_fam = def_fam.union(IPSet.any_ipv4())
+            elif dst_vpc_ips is None or not dst_vpc_ips.ipv4.intersect(rect.ips.ipv4).is_empty():
+                unc_fam = unc_fam.union(IPSet.any_ipv4())
+                restricted_notes.append(f"egress {rect.ips.format(limit=2)}")
 
+        # IPv6 coverage check
+        if not rect.ips.ipv6.is_empty():
+            v6_all = rect.ips.ipv6 == IPSet.any_ipv6().ipv6
+            v6_covers_vpc = bool(
+                dst_vpc_ips and not dst_vpc_ips.ipv6.is_empty() and dst_vpc_ips.ipv6.is_subset(rect.ips.ipv6)
+            )
+            if v6_all or v6_covers_vpc:
+                def_fam = def_fam.union(IPSet.any_ipv6())
+            elif dst_vpc_ips is None or not dst_vpc_ips.ipv6.intersect(rect.ips.ipv6).is_empty():
+                unc_fam = unc_fam.union(IPSet.any_ipv6())
+                restricted_notes.append(f"egress {rect.ips.format(limit=2)}")
+
+        if not def_fam.is_empty():
+            src_def = src_def.union(FlowSpace.from_rule(rect.protocol, def_fam, rect.ports))
+        if not unc_fam.is_empty():
+            src_unc = src_unc.union(FlowSpace.from_rule(rect.protocol, unc_fam, rect.ports))
+
+    if src_def.is_empty() and src_unc.is_empty():
+        return _SGToSGEval(FlowSpace.empty(), FlowSpace.empty())
+
+    dst_def = FlowSpace.empty()
+    dst_unc = FlowSpace.empty()
+
+    # 3. Explicit SG-ID / self ingress rules on dst_sg (definite for both IPv4 & IPv6)
     for rule in dst_sg.rules:
         if rule.direction != "ingress":
             continue
-        matches_src = (
-            (rule.referenced_sg_ref == src_sg.address)
-            or (rule.self_ref and src_sg.address == dst_sg.address)
-        )
-        if not matches_src:
-            continue
-        ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
-        dst_ingress = dst_ingress.union(FlowSpace.from_rule(rule.protocol, IPSet.any_all(), ports))
+        if (rule.referenced_sg_ref == src_sg.address) or (
+            rule.self_ref and src_sg.address == dst_sg.address
+        ):
+            ports = PortSet.from_range(rule.from_port, rule.to_port, rule.protocol)
+            dst_def = dst_def.union(FlowSpace.from_rule(rule.protocol, IPSet.any_all(), ports))
 
-    return src_egress.intersect(dst_ingress)
+    # 4. CIDR ingress rules on dst_sg (exact union per protocol/port)
+    dst_cidr_ingress = _sg_cidr_flows(dst_sg, "ingress")
+    for rect in dst_cidr_ingress.rects:
+        def_fam = IPSet.empty()
+        unc_fam = IPSet.empty()
+
+        if not rect.ips.ipv4.is_empty():
+            v4_all = rect.ips.ipv4 == IPSet.any_ipv4().ipv4
+            v4_covers_vpc = bool(
+                src_vpc_ips and not src_vpc_ips.ipv4.is_empty() and src_vpc_ips.ipv4.is_subset(rect.ips.ipv4)
+            )
+            if v4_all or v4_covers_vpc:
+                def_fam = def_fam.union(IPSet.any_ipv4())
+            elif src_vpc_ips is None or not src_vpc_ips.ipv4.intersect(rect.ips.ipv4).is_empty():
+                unc_fam = unc_fam.union(IPSet.any_ipv4())
+                restricted_notes.append(f"ingress {rect.ips.format(limit=2)}")
+
+        if not rect.ips.ipv6.is_empty():
+            v6_all = rect.ips.ipv6 == IPSet.any_ipv6().ipv6
+            v6_covers_vpc = bool(
+                src_vpc_ips and not src_vpc_ips.ipv6.is_empty() and src_vpc_ips.ipv6.is_subset(rect.ips.ipv6)
+            )
+            if v6_all or v6_covers_vpc:
+                def_fam = def_fam.union(IPSet.any_ipv6())
+            elif src_vpc_ips is None or not src_vpc_ips.ipv6.intersect(rect.ips.ipv6).is_empty():
+                unc_fam = unc_fam.union(IPSet.any_ipv6())
+                restricted_notes.append(f"ingress {rect.ips.format(limit=2)}")
+
+        if not def_fam.is_empty():
+            dst_def = dst_def.union(FlowSpace.from_rule(rect.protocol, def_fam, rect.ports))
+        if not unc_fam.is_empty():
+            dst_unc = dst_unc.union(FlowSpace.from_rule(rect.protocol, unc_fam, rect.ports))
+
+    definite = src_def.intersect(dst_def)
+    possible = src_def.union(src_unc).intersect(dst_def.union(dst_unc))
+    uncertain = possible.subtract(definite)
+    reason = ""
+    if not uncertain.is_empty():
+        uniq_notes = ", ".join(sorted(set(restricted_notes))[:3])
+        reason = (
+            f"Restricted CIDR rule(s) ({uniq_notes}) cannot be proven to match or exclude "
+            f"peer Security Group ENIs without workload IP bindings."
+        )
+    return _SGToSGEval(definite_flows=definite, uncertain_flows=uncertain, uncertain_reason=reason)
+
+
+def _sg_to_sg_flows(
+    src_sg: SecurityGroup,
+    dst_sg: SecurityGroup,
+    snapshot: NetworkSnapshot | None = None,
+) -> FlowSpace:
+    """Return definite stateful SG-to-SG FlowSpace for connectivity graph diffing."""
+    return _sg_to_sg_eval(src_sg, dst_sg, snapshot).definite_flows
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +692,7 @@ def _collect_edges(
     for src_addr, dst_addr in sorted(sg_pairs_of_interest):
         src_sg = snapshot.security_groups[src_addr]
         dst_sg = snapshot.security_groups[dst_addr]
-        fs = _sg_to_sg_flows(src_sg, dst_sg)
+        fs = _sg_to_sg_flows(src_sg, dst_sg, snapshot)
         if not fs.is_empty():
             edges[(src_addr, dst_addr)] = fs
 
@@ -757,8 +866,21 @@ def check_path_reachability(
     Returns explicit 3-state outcome: REACHABLE, UNREACHABLE, or UNKNOWN (never silently
     treats missing/ambiguous endpoints as UNREACHABLE).
     """
-    norm_proto = normalize_protocol(protocol)
-    req_ports = PortSet.from_spec(ports)
+    norm_proto, proto_err = validate_query_protocol(protocol)
+    if norm_proto is None:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=proto_err or f"Invalid protocol `{protocol}`.",
+        )
+    try:
+        req_ports = PortSet.from_spec(ports)
+    except ValueError as exc:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=f"Invalid port specification `{ports}`: {exc}",
+        )
     src_clean = src.strip()
     src_lower = src_clean.lower()
 
@@ -879,8 +1001,8 @@ def check_path_reachability(
     src_sg, src_sg_err = snapshot.resolve_security_group(src_clean)
     if src_sg is not None:
         query = FlowSpace.from_rule(norm_proto, IPSet.any_all(), req_ports)
-        allowed = _sg_to_sg_flows(src_sg, dst_sg)
-        matched = query.intersect(allowed)
+        sg_eval = _sg_to_sg_eval(src_sg, dst_sg, snapshot)
+        matched = query.intersect(sg_eval.definite_flows)
         if not matched.is_empty():
             return PathCheckResult(
                 status=ReachabilityStatus.REACHABLE,
@@ -902,6 +1024,15 @@ def check_path_reachability(
                 reason=(
                     f"Indeterminate SG-to-SG path `{_sg_display_name(src_sg)}` -> `{_sg_display_name(dst_sg)}`: "
                     f"Terraform `after_unknown` marks egress/ingress rules unknown until apply."
+                ),
+            )
+        if not query.intersect(sg_eval.uncertain_flows).is_empty():
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate SG-to-SG path `{_sg_display_name(src_sg)}` -> `{_sg_display_name(dst_sg)}`: "
+                    f"{sg_eval.uncertain_reason}"
                 ),
             )
         return PathCheckResult(

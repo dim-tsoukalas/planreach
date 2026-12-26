@@ -53,6 +53,10 @@ SUPPORTED_RESOURCE_TYPES: frozenset[str] = frozenset(
 )
 
 
+class InvalidTerraformPlanError(ValueError):
+    """Raised when an input JSON file is empty or does not match Terraform/OpenTofu plan JSON structure."""
+
+
 @dataclass
 class ParsedPlanPair:
     before: NetworkSnapshot
@@ -834,11 +838,40 @@ def _apply_after_unknown(
                             rt.unknown_fields.add(f"{addr}.{k}")
 
 
+_TERRAFORM_PLAN_SECTIONS: frozenset[str] = frozenset(
+    {"planned_values", "prior_state", "resource_changes"}
+)
+
+
+def validate_terraform_plan_dict(plan: Any, label: str = "<plan>") -> None:
+    """Strictly validate that `plan` is a non-empty Terraform/OpenTofu plan JSON structure."""
+    if not isinstance(plan, dict) or not plan:
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: expected a non-empty JSON object from `terraform show -json`."
+        )
+    has_section = any(k in plan and plan[k] is not None for k in _TERRAFORM_PLAN_SECTIONS)
+    if not has_section:
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: missing required Terraform plan sections "
+            f"(`planned_values`, `prior_state`, or `resource_changes`). Verify `terraform show -json` succeeded."
+        )
+    if "format_version" in plan and not isinstance(plan["format_version"], str):
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: `format_version` must be a string."
+        )
+
+
 def parse_plan_dicts(
     plans: list[dict[str, Any]],
     plan_labels: list[str] | None = None,
 ) -> ParsedPlanPair:
     """Parse one or more Terraform plan JSON dicts into merged Before/After NetworkSnapshots."""
+    if not plans:
+        raise InvalidTerraformPlanError("No Terraform plan inputs were provided.")
+    for idx, plan in enumerate(plans):
+        lbl = plan_labels[idx] if (plan_labels and idx < len(plan_labels)) else f"plan[{idx}]"
+        validate_terraform_plan_dict(plan, label=lbl)
+
     before_snap = NetworkSnapshot()
     after_snap = NetworkSnapshot()
     all_changes: list[dict[str, Any]] = []

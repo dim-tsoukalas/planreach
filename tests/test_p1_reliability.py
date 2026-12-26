@@ -316,6 +316,48 @@ class TestP1ReliabilityFixes(unittest.TestCase):
         comment_step = next(s for s in steps if "PR comment" in (s.get("name") or ""))
         self.assertIn("steps.run_planreach.outputs.has_report == 'true'", comment_step["if"])
 
+    def test_p2_23_regression_edge_cases_default_nacl_and_after_unknown_associations(self) -> None:
+        """Issue 23 gap audit: default NACL without vpc_id, after_unknown associations, and default RT same-VPC."""
+        # 1. aws_default_network_acl with missing vpc_id -> UNKNOWN for unassociated subnet
+        plan_ambig_default_nacl = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_vpc.v", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+                        {"address": "aws_subnet.s", "type": "aws_subnet", "values": {"id": "sub-1", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "pub-a"}}},
+                        {"address": "aws_route_table.rt", "type": "aws_route_table", "values": {"id": "rtb-1", "vpc_id": "vpc-1", "route": [{"cidr_block": "0.0.0.0/0", "gateway_id": "igw-1"}]}},
+                        {"address": "aws_route_table_association.rta", "type": "aws_route_table_association", "values": {"route_table_id": "rtb-1", "subnet_id": "sub-1"}},
+                        {"address": "aws_default_network_acl.d", "type": "aws_default_network_acl", "values": {"id": "acl-d", "default_network_acl_id": "acl-d", "vpc_id": None, "ingress": [], "egress": []}},
+                    ]
+                }
+            },
+        }
+        inv = [{"name": "Pub unreachable", "assert": "unreachable", "from": "internet", "to": "subnet:pub-a", "protocol": "tcp", "ports": "443"}]
+        rep = analyze_plan_dicts([plan_ambig_default_nacl], invariants=inv)
+        self.assertEqual(rep.invariant_results[0].status, "unknown")
+
+        # 2. Same-VPC check with unsupported aws_default_route_table and no explicit RT -> UNKNOWN
+        plan_default_rt = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_vpc.v", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+                        {"address": "aws_subnet.a", "type": "aws_subnet", "values": {"id": "sub-a", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "sub-a"}}},
+                        {"address": "aws_subnet.b", "type": "aws_subnet", "values": {"id": "sub-b", "vpc_id": "vpc-1", "cidr_block": "10.0.2.0/24", "tags": {"Name": "sub-b"}}},
+                        {"address": "aws_default_route_table.d", "type": "aws_default_route_table", "values": {"id": "rtb-default"}},
+                    ]
+                }
+            },
+        }
+        inv_local = [{"name": "A reaches B", "assert": "reachable", "from": "subnet:sub-a", "to": "subnet:sub-b", "protocol": "tcp", "ports": "443"}]
+        rep_rt = analyze_plan_dicts([plan_default_rt], invariants=inv_local)
+        self.assertEqual(rep_rt.invariant_results[0].status, "unknown")
+        self.assertIn("UNSUPPORTED_NETWORK_RESOURCE", {f.code for f in rep_rt.findings})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 **Infracost, but for Cloud Network Reachability, Shadowed Firewall Rules & Segmentation Invariants.**
 
-PlanReach is an **offline, deterministic** verification engine for **Terraform & OpenTofu** plans (`terraform show -json`). In under **0.5 seconds**—with **zero AWS credentials** and **zero LLM hallucinations**—it mathematically computes:
+PlanReach is an **offline, deterministic** verification engine for **Terraform & OpenTofu** plans (`terraform show -json`). Running locally or in CI with **zero AWS credentials** and **zero LLM calls** (reproducible benchmarks in `benchmarks/bench_plans.py`), it computes:
 
 1. **Effective Connectivity Diff (Before → After):** Newly opened paths and silently broken paths at both the **Security Group layer** (dual-stack IPv4/IPv6, split equivalent CIDRs like `0.0.0.0/1 + 128.0.0.0/1`, SG-to-SG) and the **Subnet/Route Table/NACL layer** (`subnet:<name>` with longest-prefix IGW/NAT/peering routing + associated NACL forward/return rules).
 2. **Ordered NACL Rule Conflicts:** Exact detection of **100% shadowed**, **partially shadowed**, **redundant**, and **duplicate-number** rules using packet-space interval algebra.
@@ -14,7 +14,7 @@ PlanReach is an **offline, deterministic** verification engine for **Terraform &
 
 ## Why Static Linters (Checkov / Trivy) Aren't Enough
 
-Static IaC scanners inspect one resource at a time (`is port 22 open to 0.0.0.0/0?`). They give a **100% green checkmark** when a human or AI coding agent:
+Static IaC scanners inspect one resource at a time (`is port 22 open to 0.0.0.0/0?`). They can pass without warning when a human or AI coding agent:
 - Tightens a Security Group and silently breaks `prod-alb -> prod-app:8080`
 - Adds a NACL `DENY` rule `#200` that is **completely shadowed** by an earlier `ALLOW` rule `#100`
 - Edits a NACL egress rule and forgets ephemeral return ports `1024-65535` (instant outage)
@@ -147,19 +147,39 @@ invariants:
 
 ---
 
+## CLI Exit Codes (CI/CD Integration)
+
+Every CLI exit code is deterministic and centralized with JSON `has_blocking_failures`:
+
+| Command | Exit Code | Meaning |
+| :--- | :---: | :--- |
+| `planreach diff` | `0` | Passed — no blocking invariant failures (and if `--fail-on-high` is set, no `CRITICAL`/`HIGH` findings or connectivity changes). |
+| `planreach diff` | `1` | Failed — at least one blocking invariant failed or evaluated to `UNKNOWN`, or `--fail-on-high` detected a `CRITICAL`/`HIGH` finding or connectivity change. |
+| `planreach diff` | `4` | Input/schema error — missing file, invalid/malformed/incomplete (`complete: false`) or errored (`errored: true`) plan JSON, invalid/empty/duplicate-key YAML invariants. |
+| `planreach check` | `0` | Path is `REACHABLE`. |
+| `planreach check` | `2` | Path is `UNREACHABLE` (blocked). |
+| `planreach check` | `3` | Path is `UNKNOWN` (missing/ambiguous endpoint, `after_unknown`, partial ephemeral return ports, or unmodeled routing target). |
+| `planreach check` | `4` | Input/schema error — invalid or unreadable Terraform plan JSON. |
+
+---
+
 ## Modeling Scope & Current Boundaries (v0.1.9)
 
-PlanReach is intentionally explicit about what is mathematically verified today versus what is out of scope:
+PlanReach is intentionally explicit about what is verified within its current AWS VPC model versus what is out of scope:
 
 | Capability | Status (v0.1.9) | Details |
 | :--- | :---: | :--- |
 | **Security Group ingress/egress** | Modeled | Exact IPv4 + IPv6 interval algebra; catches `::/0`, split equivalent CIDRs (`0.0.0.0/1 + 128.0.0.0/1`), partial public CIDRs, SG-to-SG, and `(known after apply)` expression links. |
-| **Subnet Route Tables + Associated NACLs** | Modeled | Interval-based longest-prefix routing (including split IGW routes like `0.0.0.0/1 + 128.0.0.0/1`, `nat`, local VPC, peering) + subnet-associated NACL forward/return rules (empty custom NACLs enforce AWS implicit catch-all DENY). |
-| **Ordered NACL conflicts & stateless traps** | Modeled | Full/partial shadowing, redundant rules, duplicate rule numbers, and missing ephemeral return ports. |
+| **Subnet Route Tables + Associated & Default NACLs** | Modeled | Interval-based longest-prefix routing (split IGW routes, `nat`, local VPC with more-specific override detection, validated VPC peering) + custom `aws_network_acl` and `aws_default_network_acl` forward/return rules (partial ephemeral return ports fail closed as `UNKNOWN`). |
+| **Ordered NACL conflicts & stateless traps** | Modeled | Full/partial shadowing, redundant rules, duplicate rule numbers, and missing ephemeral return ports (`1024-65535`). |
 | **Multi-state plan merging** | Modeled | Order-independent per-plan address namespacing with cross-state AWS ID resolution; ambiguous bare selectors fail closed (`UNKNOWN`). |
-| **Fail-closed `UNKNOWN` propagation** | Modeled | 3-state reachability (`REACHABLE`, `UNREACHABLE`, `UNKNOWN`) across endpoints, Terraform `after_unknown` network attributes, and subnets missing modeled route tables. |
+| **Strict input validation & fail-closed `UNKNOWN`** | Modeled | Rejects malformed, `errored: true`, or `complete: false` plans and duplicate-key/empty YAML invariants; propagates `UNKNOWN` across unresolved targets/associations, `after_unknown` attributes, and unsupported route targets. |
 | **Workload-to-subnet SG binding** | Not yet | Pure `sg:` invariants evaluate conservatively at the Security Group layer unless you also assert `subnet:<name>` invariants. |
-| **Transit Gateway, AWS Network Firewall, live console drift** | Not yet | Offline analysis of Terraform plan JSON only; live AWS API state is never queried. |
+| **Transit Gateway, AWS Network Firewall, live console drift** | Not yet | Unsupported networking resources are surfaced as findings and fail closed (`UNKNOWN`) on routes targeting them; live AWS API state is never queried. |
+
+### Reproducible Performance Benchmarks
+
+Run `PYTHONPATH=. python3 benchmarks/bench_plans.py` to measure synthetic multi-tier AWS plans on your machine (10 / 50 / 200 SGs with NACLs, subnets, and invariants). On a typical Linux laptop (Python 3.14), median end-to-end analysis runs in ~38 ms (10 SGs), ~174 ms (50 SGs), and ~387 ms (200 SGs).
 
 ---
 

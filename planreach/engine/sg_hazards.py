@@ -166,4 +166,48 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
                 )
             )
 
+    # 5. Surface standalone rules whose target resource ID could not be resolved at plan time
+    for rule_addr, direction in sorted(after.unresolved_sg_rules):
+        findings.append(
+            Finding(
+                code="TERRAFORM_UNRESOLVED_RULE_TARGET",
+                severity=Severity.HIGH,
+                title=f"Unresolved Security Group target on {rule_addr}",
+                detail=(
+                    f"Standalone Security Group rule `{rule_addr}` ({direction}) has no resolvable "
+                    f"`security_group_id` at plan time. Affected invariants fail closed as UNKNOWN."
+                ),
+                resource=rule_addr,
+                remediation="Reference the target Security Group directly or ensure its ID is statically resolvable in the plan.",
+            )
+        )
+    for rule_addr in sorted(after.unresolved_nacl_rules):
+        findings.append(
+            Finding(
+                code="TERRAFORM_UNRESOLVED_RULE_TARGET",
+                severity=Severity.HIGH,
+                title=f"Unresolved Network ACL target on {rule_addr}",
+                detail=(
+                    f"Standalone NACL rule `{rule_addr}` has no resolvable `network_acl_id` at plan time. "
+                    f"NACL invariants fail closed as UNKNOWN."
+                ),
+                resource=rule_addr,
+                remediation="Reference the target Network ACL directly or ensure its ID is statically resolvable in the plan.",
+            )
+        )
+    for route_addr in sorted(after.unresolved_routes):
+        findings.append(
+            Finding(
+                code="TERRAFORM_UNRESOLVED_RULE_TARGET",
+                severity=Severity.HIGH,
+                title=f"Unresolved Route Table target on {route_addr}",
+                detail=(
+                    f"Standalone route `{route_addr}` has no resolvable `route_table_id` at plan time. "
+                    f"Subnet routing invariants fail closed as UNKNOWN."
+                ),
+                resource=route_addr,
+                remediation="Reference the target Route Table directly or ensure its ID is statically resolvable in the plan.",
+            )
+        )
+
     return findings

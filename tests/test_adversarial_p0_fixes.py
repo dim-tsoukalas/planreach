@@ -1037,6 +1037,387 @@ class TestAdversarialP0Fixes(unittest.TestCase):
             self.assertEqual(rep.stats["opened_paths"], 0, f"{label} should not report OPENED")
             self.assertEqual(rep.stats["removed_paths"], 0, f"{label} should not report REMOVED")
 
+    def test_p0_22_unresolved_sg_rule_target_fails_closed_as_unknown(self) -> None:
+        """Issue 01: Standalone SG rule with unresolvable security_group_id or peer target must return UNKNOWN."""
+        # Case A: standalone ingress rule whose security_group_id cannot be determined at plan time
+        plan_unresolved_target = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_security_group.db",
+                            "type": "aws_security_group",
+                            "values": {"id": "sg-db", "name": "prod-db", "ingress": [], "egress": []},
+                        },
+                        {
+                            "address": "aws_vpc_security_group_ingress_rule.dynamic_rule",
+                            "type": "aws_vpc_security_group_ingress_rule",
+                            "values": {
+                                "security_group_id": None,
+                                "ip_protocol": "tcp",
+                                "from_port": 5432,
+                                "to_port": 5432,
+                                "cidr_ipv4": "0.0.0.0/0",
+                            },
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {
+                "name": "DB unreachable from Internet",
+                "assert": "unreachable",
+                "from": "internet",
+                "to": "sg:prod-db",
+                "protocol": "tcp",
+                "ports": "5432",
+                "severity": "critical",
+            }
+        ]
+        rep = analyze_plan_dicts([plan_unresolved_target], invariants=invariants)
+        self.assertTrue(rep.has_blocking_failures)
+        self.assertFalse(rep.invariant_results[0].passed)
+        self.assertEqual(rep.invariant_results[0].status, "unknown")
+        self.assertIn("TERRAFORM_UNRESOLVED_RULE_TARGET", {f.code for f in rep.findings})
+
+        # Case B: standalone rule with known target SG but unresolved peer (e.g., prefix_list_id or null ref)
+        plan_unresolved_peer = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_security_group.db",
+                            "type": "aws_security_group",
+                            "values": {"id": "sg-db", "name": "prod-db", "ingress": [], "egress": []},
+                        },
+                        {
+                            "address": "aws_vpc_security_group_ingress_rule.pl_rule",
+                            "type": "aws_vpc_security_group_ingress_rule",
+                            "values": {
+                                "security_group_id": "sg-db",
+                                "ip_protocol": "tcp",
+                                "from_port": 5432,
+                                "to_port": 5432,
+                                "prefix_list_id": "pl-12345678",
+                            },
+                        },
+                    ]
+                }
+            },
+        }
+        rep_peer = analyze_plan_dicts([plan_unresolved_peer], invariants=invariants)
+        self.assertTrue(rep_peer.has_blocking_failures)
+        self.assertFalse(rep_peer.invariant_results[0].passed)
+        self.assertEqual(rep_peer.invariant_results[0].status, "unknown")
+
+    def test_p0_23_connectivity_diff_no_false_removal_on_cidr_replacement(self) -> None:
+        """Issue 02: Replacing an SG-referenced rule with an equivalent CIDR rule must not report a false REMOVED."""
+        base_resources = [
+            {"address": "aws_vpc.main", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+            {"address": "aws_security_group.alb", "type": "aws_security_group", "values": {"id": "sg-alb", "name": "prod-alb", "vpc_id": "vpc-1", "ingress": [], "egress": []}},
+            {"address": "aws_security_group.app", "type": "aws_security_group", "values": {"id": "sg-app", "name": "prod-app", "vpc_id": "vpc-1", "ingress": [], "egress": []}},
+            {"address": "aws_vpc_security_group_egress_rule.alb_out", "type": "aws_vpc_security_group_egress_rule", "values": {"security_group_id": "sg-alb", "ip_protocol": "tcp", "from_port": 8080, "to_port": 8080, "cidr_ipv4": "10.0.0.0/16"}},
+        ]
+        # Before: app allows SG-referenced alb; After: app allows full VPC CIDR 10.0.0.0/16 (still covers alb!)
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {
+                "values": {
+                    "root_module": {
+                        "resources": [
+                            *base_resources,
+                            {"address": "aws_vpc_security_group_ingress_rule.app_in", "type": "aws_vpc_security_group_ingress_rule", "values": {"security_group_id": "sg-app", "ip_protocol": "tcp", "from_port": 8080, "to_port": 8080, "referenced_security_group_id": "sg-alb"}},
+                        ]
+                    }
+                }
+            },
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        *base_resources,
+                        {"address": "aws_vpc_security_group_ingress_rule.app_in", "type": "aws_vpc_security_group_ingress_rule", "values": {"security_group_id": "sg-app", "ip_protocol": "tcp", "from_port": 8080, "to_port": 8080, "cidr_ipv4": "10.0.0.0/16"}},
+                    ]
+                }
+            },
+        }
+        rep = analyze_plan_dicts([plan])
+        alb_to_app_removed = [
+            c
+            for c in rep.connectivity_changes
+            if c.change_type == "REMOVED" and "prod-alb" in c.source and "prod-app" in c.destination
+        ]
+        self.assertEqual(alb_to_app_removed, [], f"False REMOVED reported: {alb_to_app_removed}")
+
+        # Reverse direction (CIDR -> SG-ref): must not report a false OPENED for alb -> app
+        plan_rev = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": plan["planned_values"]["root_module"]}},
+            "planned_values": {"root_module": plan["prior_state"]["values"]["root_module"]},
+        }
+        rep_rev = analyze_plan_dicts([plan_rev])
+        alb_to_app_opened = [
+            c
+            for c in rep_rev.connectivity_changes
+            if c.change_type == "OPENED" and "prod-alb" in c.source and "prod-app" in c.destination
+        ]
+        self.assertEqual(alb_to_app_opened, [], f"False OPENED reported: {alb_to_app_opened}")
+
+    def test_p0_24_unknown_nacl_rules_propagate_unknown_to_nacl_invariants(self) -> None:
+        """Issue 03: Unknown NACL rules must fail closed (UNKNOWN) on no_shadowed_rules & no_stateless_traps."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {
+                            "address": "aws_network_acl.dyn",
+                            "type": "aws_network_acl",
+                            "values": {"id": "acl-dyn", "vpc_id": "vpc-1", "ingress": [], "egress": []},
+                        }
+                    ]
+                }
+            },
+            "resource_changes": [
+                {
+                    "address": "aws_network_acl.dyn",
+                    "type": "aws_network_acl",
+                    "change": {
+                        "actions": ["create"],
+                        "before": None,
+                        "after": {"id": "acl-dyn", "vpc_id": "vpc-1", "ingress": [], "egress": []},
+                        "after_unknown": {"ingress": True},
+                    },
+                }
+            ],
+        }
+        invariants = [
+            {"name": "No shadowed rules", "assert": "no_shadowed_rules", "severity": "high"},
+            {"name": "No stateless traps", "assert": "no_stateless_traps", "severity": "high"},
+        ]
+        rep = analyze_plan_dicts([plan], invariants=invariants)
+        self.assertTrue(rep.has_blocking_failures)
+        for inv in rep.invariant_results:
+            self.assertFalse(inv.passed, f"{inv.name} should not pass with unknown NACL rules")
+            self.assertEqual(inv.status, "unknown")
+
+    def test_p0_25_malformed_nested_terraform_plans_rejected(self) -> None:
+        """Issue 04: Malformed nested resource structures in Terraform plans must raise InvalidTerraformPlanError."""
+        from planreach.parsers.terraform_aws import InvalidTerraformPlanError
+
+        bad_plans: list[dict[str, Any]] = [
+            {"planned_values": {"root_module": "not-a-dict"}},
+            {"planned_values": {"root_module": {"resources": ["not-a-dict"]}}},
+            {"planned_values": {"root_module": {"resources": [{"type": "aws_security_group"}]}}},
+            {
+                "planned_values": {
+                    "root_module": {
+                        "resources": [
+                            {"address": "aws_security_group.x", "type": "aws_security_group", "values": "corrupt"}
+                        ]
+                    }
+                }
+            },
+            {
+                "planned_values": {
+                    "root_module": {
+                        "resources": [
+                            {
+                                "address": "aws_security_group.x",
+                                "type": "aws_security_group",
+                                "values": {"ingress": "not-a-list"},
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "planned_values": {
+                    "root_module": {
+                        "resources": [
+                            {
+                                "address": "aws_security_group.x",
+                                "type": "aws_security_group",
+                                "values": {"ingress": [{"cidr_blocks": "0.0.0.0/0"}]},
+                            }
+                        ]
+                    }
+                }
+            },
+            {"planned_values": {"root_module": {"child_modules": ["not-a-module"]}}},
+            {"prior_state": {"values": "corrupt"}},
+            {"resource_changes": ["not-a-dict"]},
+            {"resource_changes": [{"address": "aws_vpc.v", "type": "aws_vpc", "change": "bad"}]},
+        ]
+        for bad in bad_plans:
+            with self.assertRaises(InvalidTerraformPlanError, msg=f"Should reject malformed plan: {bad}"):
+                analyze_plan_dicts([bad])
+
+    def test_p0_26_incomplete_terraform_plan_rejected(self) -> None:
+        """Issue 05: Plans with complete=false must raise InvalidTerraformPlanError and exit 4 in CLI."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from planreach.cli import main as cli_main
+        from planreach.parsers.terraform_aws import InvalidTerraformPlanError
+
+        incomplete_plan = {
+            "format_version": "1.2",
+            "complete": False,
+            "planned_values": {"root_module": {"resources": []}},
+        }
+        with self.assertRaises(InvalidTerraformPlanError):
+            analyze_plan_dicts([incomplete_plan])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "partial.json"
+            p.write_text(json.dumps(incomplete_plan), encoding="utf-8")
+            rc = cli_main(["diff", str(p)])
+            self.assertEqual(rc, 4)
+
+    def test_p0_27_default_network_acl_supported_for_unassociated_subnets(self) -> None:
+        """Issue 06: aws_default_network_acl governs VPC subnets without custom NACLs and catches conflicts."""
+        plan = {
+            "format_version": "1.2",
+            "prior_state": {"values": {"root_module": {"resources": []}}},
+            "planned_values": {
+                "root_module": {
+                    "resources": [
+                        {"address": "aws_vpc.main", "type": "aws_vpc", "values": {"id": "vpc-1", "cidr_block": "10.0.0.0/16"}},
+                        {"address": "aws_subnet.pub", "type": "aws_subnet", "values": {"id": "sub-pub", "vpc_id": "vpc-1", "cidr_block": "10.0.1.0/24", "tags": {"Name": "pub-a"}}},
+                        {
+                            "address": "aws_route_table.pub_rt",
+                            "type": "aws_route_table",
+                            "values": {"id": "rtb-pub", "vpc_id": "vpc-1", "route": [{"cidr_block": "0.0.0.0/0", "gateway_id": "igw-1"}]},
+                        },
+                        {"address": "aws_route_table_association.pub_assoc", "type": "aws_route_table_association", "values": {"route_table_id": "rtb-pub", "subnet_id": "sub-pub"}},
+                        # Locked-down aws_default_network_acl (allows only 443, blocks 22, and has shadowed rule #200)
+                        {
+                            "address": "aws_default_network_acl.default",
+                            "type": "aws_default_network_acl",
+                            "values": {
+                                "id": "acl-default",
+                                "default_network_acl_id": "acl-default",
+                                "vpc_id": "vpc-1",
+                                "ingress": [
+                                    {"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "0.0.0.0/0", "from_port": 443, "to_port": 443},
+                                    {"rule_no": 200, "protocol": "tcp", "action": "deny", "cidr_block": "198.51.100.0/24", "from_port": 443, "to_port": 443},
+                                ],
+                                "egress": [
+                                    {"rule_no": 100, "protocol": "tcp", "action": "allow", "cidr_block": "0.0.0.0/0", "from_port": 1024, "to_port": 65535},
+                                ],
+                            },
+                        },
+                    ]
+                }
+            },
+        }
+        invariants = [
+            {"name": "HTTPS allowed by default NACL", "assert": "reachable", "from": "internet", "to": "subnet:pub-a", "protocol": "tcp", "ports": "443", "severity": "critical"},
+            {"name": "SSH blocked by default NACL", "assert": "unreachable", "from": "internet", "to": "subnet:pub-a", "protocol": "tcp", "ports": "22", "severity": "critical"},
+            {"name": "No shadowed rules catches default NACL", "assert": "no_shadowed_rules", "severity": "high"},
+        ]
+        rep = analyze_plan_dicts([plan], invariants=invariants)
+        by_name = {r.name: r for r in rep.invariant_results}
+        self.assertTrue(by_name["HTTPS allowed by default NACL"].passed)
+        self.assertTrue(by_name["SSH blocked by default NACL"].passed)
+        self.assertFalse(by_name["No shadowed rules catches default NACL"].passed)
+        self.assertIn("NACL_SHADOWED_CONTRADICTION", {f.code for f in rep.findings})
+
+    def test_p0_28_vpc_peering_reachability_validates_same_peering_and_vpcs(self) -> None:
+        """Issue 07: Cross-VPC peering must validate matching peering IDs and correct VPC endpoints."""
+
+        def _peering_plan(
+            fwd_pcx: str,
+            rev_pcx: str,
+            peerings: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            return {
+                "format_version": "1.2",
+                "prior_state": {"values": {"root_module": {"resources": []}}},
+                "planned_values": {
+                    "root_module": {
+                        "resources": [
+                            {"address": "aws_vpc.a", "type": "aws_vpc", "values": {"id": "vpc-a", "cidr_block": "10.1.0.0/16"}},
+                            {"address": "aws_vpc.b", "type": "aws_vpc", "values": {"id": "vpc-b", "cidr_block": "10.2.0.0/16"}},
+                            {"address": "aws_vpc.c", "type": "aws_vpc", "values": {"id": "vpc-c", "cidr_block": "10.3.0.0/16"}},
+                            {"address": "aws_subnet.sa", "type": "aws_subnet", "values": {"id": "sub-a", "vpc_id": "vpc-a", "cidr_block": "10.1.1.0/24", "tags": {"Name": "sub-a"}}},
+                            {"address": "aws_subnet.sb", "type": "aws_subnet", "values": {"id": "sub-b", "vpc_id": "vpc-b", "cidr_block": "10.2.1.0/24", "tags": {"Name": "sub-b"}}},
+                            {"address": "aws_route_table.rta", "type": "aws_route_table", "values": {"id": "rtb-a", "vpc_id": "vpc-a", "route": [{"cidr_block": "10.2.0.0/16", "vpc_peering_connection_id": fwd_pcx}]}},
+                            {"address": "aws_route_table.rtb", "type": "aws_route_table", "values": {"id": "rtb-b", "vpc_id": "vpc-b", "route": [{"cidr_block": "10.1.0.0/16", "vpc_peering_connection_id": rev_pcx}]}},
+                            {"address": "aws_route_table_association.aa", "type": "aws_route_table_association", "values": {"route_table_id": "rtb-a", "subnet_id": "sub-a"}},
+                            {"address": "aws_route_table_association.ab", "type": "aws_route_table_association", "values": {"route_table_id": "rtb-b", "subnet_id": "sub-b"}},
+                            *peerings,
+                        ]
+                    }
+                },
+            }
+
+        inv_reach = [{"name": "A->B", "assert": "reachable", "from": "subnet:sub-a", "to": "subnet:sub-b", "protocol": "tcp", "ports": "443", "severity": "critical"}]
+        inv_unreach = [{"name": "A->B blocked", "assert": "unreachable", "from": "subnet:sub-a", "to": "subnet:sub-b", "protocol": "tcp", "ports": "443", "severity": "critical"}]
+
+        # 1. Valid peering connecting vpc-a <-> vpc-b referenced by both routes -> REACHABLE
+        valid_pcx = [{"address": "aws_vpc_peering_connection.ab", "type": "aws_vpc_peering_connection", "values": {"id": "pcx-ab", "vpc_id": "vpc-a", "peer_vpc_id": "vpc-b"}}]
+        rep_ok = analyze_plan_dicts([_peering_plan("pcx-ab", "pcx-ab", valid_pcx)], invariants=inv_reach)
+        self.assertTrue(rep_ok.invariant_results[0].passed)
+
+        # 2. Mismatched peering IDs on forward vs reverse routes -> UNREACHABLE
+        two_pcx = [
+            {"address": "aws_vpc_peering_connection.ac", "type": "aws_vpc_peering_connection", "values": {"id": "pcx-ac", "vpc_id": "vpc-a", "peer_vpc_id": "vpc-c"}},
+            {"address": "aws_vpc_peering_connection.bc", "type": "aws_vpc_peering_connection", "values": {"id": "pcx-bc", "vpc_id": "vpc-b", "peer_vpc_id": "vpc-c"}},
+        ]
+        rep_mismatch = analyze_plan_dicts([_peering_plan("pcx-ac", "pcx-bc", two_pcx)], invariants=inv_unreach)
+        self.assertTrue(rep_mismatch.invariant_results[0].passed)
+        self.assertEqual(rep_mismatch.invariant_results[0].status, "passed")
+
+        # 3. Same peering ID on both routes, but peering connects vpc-a <-> vpc-c (wrong peer VPC) -> UNREACHABLE
+        wrong_pcx = [{"address": "aws_vpc_peering_connection.ac", "type": "aws_vpc_peering_connection", "values": {"id": "pcx-ac", "vpc_id": "vpc-a", "peer_vpc_id": "vpc-c"}}]
+        rep_wrong_vpc = analyze_plan_dicts([_peering_plan("pcx-ac", "pcx-ac", wrong_pcx)], invariants=inv_unreach)
+        self.assertTrue(rep_wrong_vpc.invariant_results[0].passed)
+
+        # 4. Same external peering ID not modeled in plan -> UNKNOWN (fail closed!)
+        rep_ext = analyze_plan_dicts([_peering_plan("pcx-external", "pcx-external", [])], invariants=inv_reach)
+        self.assertFalse(rep_ext.invariant_results[0].passed)
+        self.assertEqual(rep_ext.invariant_results[0].status, "unknown")
+
+    def test_p0_29_duplicate_yaml_keys_rejected(self) -> None:
+        """Issue 08: Duplicate keys in planreach.yaml must raise ValueError instead of silently overwriting."""
+        import tempfile
+        from pathlib import Path
+        from planreach.engine.invariants import load_invariants_yaml
+
+        dup_nested = (
+            "version: 1\n"
+            "invariants:\n"
+            "  - name: Duplicate ports\n"
+            "    assert: unreachable\n"
+            "    from: internet\n"
+            "    to: sg:prod-db\n"
+            "    protocol: tcp\n"
+            "    ports: '5432'\n"
+            "    ports: '80'\n"
+        )
+        dup_top = (
+            "version: 1\n"
+            "invariants:\n"
+            "  - name: First block\n"
+            "    assert: no_shadowed_rules\n"
+            "invariants:\n"
+            "  - name: Second block\n"
+            "    assert: no_stateless_traps\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for idx, content in enumerate((dup_nested, dup_top)):
+                p = Path(tmpdir) / f"dup_{idx}.yaml"
+                p.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Should reject duplicate keys in case {idx}"):
+                    load_invariants_yaml(p)
+
 
 if __name__ == "__main__":
     unittest.main()

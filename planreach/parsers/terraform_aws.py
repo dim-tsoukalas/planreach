@@ -47,6 +47,7 @@ SUPPORTED_RESOURCE_TYPES: frozenset[str] = frozenset(
         "aws_vpc_security_group_ingress_rule",
         "aws_vpc_security_group_egress_rule",
         "aws_network_acl",
+        "aws_default_network_acl",
         "aws_network_acl_rule",
         "aws_network_acl_association",
     }
@@ -309,10 +310,15 @@ def _build_snapshot_from_resources(
                         ipv6_cidrs = [str(c) for c in (rule.get("ipv6_cidr_blocks") or []) if c]
                         sg_refs = [str(s) for s in (rule.get("security_groups") or []) if s]
                         self_ref = bool(rule.get("self", False))
+                        prefix_lists = [str(p) for p in (rule.get("prefix_list_ids") or []) if p]
                         proto = normalize_protocol(rule.get("protocol"))
                         fp = _int_or_none(rule.get("from_port"))
                         tp = _int_or_none(rule.get("to_port"))
                         desc = str(rule.get("description") or "")
+
+                        if prefix_lists or (not cidrs and not ipv6_cidrs and not sg_refs and not self_ref):
+                            sg.unknown_fields.add(direction)
+                            sg.unknown_fields.add(f"{addr}.{direction}.unresolved_target")
 
                         if cidrs or ipv6_cidrs or (not sg_refs and not self_ref):
                             sg.rules.append(
@@ -360,14 +366,25 @@ def _build_snapshot_from_resources(
             if sg_id and sg_id not in snapshot.id_to_address:
                 snapshot.id_to_address[sg_id] = sg.address
 
-        elif rtype == "aws_network_acl":
-            nacl_id = values.get("id")
+        elif rtype in ("aws_network_acl", "aws_default_network_acl"):
+            is_default = rtype == "aws_default_network_acl"
+            default_acl_id = values.get("default_network_acl_id") if is_default else None
+            nacl_id = values.get("id") or default_acl_id
+            vpc_ref = _resolve_field_ref(values, "vpc_id", addr, config_refs)
+            if not vpc_ref and is_default:
+                # `default_network_acl_id` often references `aws_vpc.<name>.default_network_acl_id`
+                cfg_default_ref = (
+                    config_refs.get(addr) or config_refs.get(_strip_index(addr)) or {}
+                ).get("default_network_acl_id")
+                if cfg_default_ref and ("aws_vpc." in cfg_default_ref):
+                    vpc_ref = cfg_default_ref
             nacl = NetworkACL(
                 address=addr,
                 nacl_id=nacl_id,
-                vpc_ref=_resolve_field_ref(values, "vpc_id", addr, config_refs),
+                vpc_ref=vpc_ref,
                 name=_extract_tag_name(values),
                 subnet_refs=[str(s) for s in (values.get("subnet_ids") or []) if s],
+                is_default=is_default,
             )
             for direction in ("ingress", "egress"):
                 for rule in values.get(direction) or []:
@@ -393,6 +410,8 @@ def _build_snapshot_from_resources(
             snapshot.nacls[addr] = nacl
             if nacl_id:
                 snapshot.id_to_address[nacl_id] = addr
+            if default_acl_id and default_acl_id != nacl_id:
+                snapshot.id_to_address[default_acl_id] = addr
 
         else:
             deferred.append(res)
@@ -414,7 +433,8 @@ def _build_snapshot_from_resources(
             resolved_sg = snapshot.resolve_ref(raw_sg_ref)
 
             if rtype == "aws_security_group_rule":
-                direction = str(values.get("type") or "ingress").lower()
+                raw_type = values.get("type")
+                direction = str(raw_type).strip().lower() if isinstance(raw_type, str) and raw_type.strip() else "unknown"
                 proto = normalize_protocol(values.get("protocol"))
                 cidrs = [str(c) for c in (values.get("cidr_blocks") or []) if c]
                 ipv6_cidrs = [str(c) for c in (values.get("ipv6_cidr_blocks") or []) if c]
@@ -445,13 +465,25 @@ def _build_snapshot_from_resources(
             )
 
             # Track external target or referenced SG IDs explicitly (never silently drop!)
+            has_peer_target = bool(
+                rule_obj.cidr_blocks
+                or rule_obj.ipv6_cidr_blocks
+                or rule_obj.referenced_sg_ref
+                or rule_obj.self_ref
+            )
             if resolved_sg and resolved_sg in snapshot.security_groups:
                 target_sg = snapshot.security_groups[resolved_sg]
                 target_sg.rules.append(rule_obj)
                 if direction == "ingress":
                     target_sg.has_standalone_ingress = True
-                else:
+                elif direction == "egress":
                     target_sg.has_standalone_egress = True
+                else:
+                    target_sg.unknown_fields.add("unknown")
+                    target_sg.unknown_fields.add(f"{addr}.type")
+                if not has_peer_target:
+                    target_sg.unknown_fields.add(direction)
+                    target_sg.unknown_fields.add(f"{addr}.unresolved_peer")
             elif raw_sg_ref:
                 snapshot.external_sg_refs.add(raw_sg_ref)
                 # Synthesize external placeholder SG so connectivity diffs still inspect its rules
@@ -461,7 +493,16 @@ def _build_snapshot_from_resources(
                         address=ext_addr, sg_id=raw_sg_ref, name=raw_sg_ref
                     )
                     snapshot.id_to_address[raw_sg_ref] = ext_addr
-                snapshot.security_groups[ext_addr].rules.append(rule_obj)
+                ext_sg = snapshot.security_groups[ext_addr]
+                ext_sg.rules.append(rule_obj)
+                if not has_peer_target:
+                    ext_sg.unknown_fields.add(direction)
+                    ext_sg.unknown_fields.add(f"{addr}.unresolved_peer")
+            else:
+                # Target security_group_id could not be determined at plan time -> fail closed
+                entry = (addr, direction if direction in ("ingress", "egress") else "unknown")
+                if entry not in snapshot.unresolved_sg_rules:
+                    snapshot.unresolved_sg_rules.append(entry)
 
             if rule_obj.referenced_sg_ref and rule_obj.referenced_sg_ref not in snapshot.security_groups:
                 snapshot.external_sg_refs.add(rule_obj.referenced_sg_ref)
@@ -470,7 +511,16 @@ def _build_snapshot_from_resources(
             raw_nacl_ref = _resolve_field_ref(values, "network_acl_id", addr, config_refs)
             resolved_nacl = snapshot.resolve_ref(raw_nacl_ref)
             rnum = _int_or_none(values.get("rule_number"))
+            if not raw_nacl_ref:
+                if addr not in snapshot.unresolved_nacl_rules:
+                    snapshot.unresolved_nacl_rules.append(addr)
+                continue
             if rnum is None:
+                if resolved_nacl and resolved_nacl in snapshot.nacls:
+                    snapshot.nacls[resolved_nacl].unknown_fields.add(f"{addr}.rule_number")
+                else:
+                    if addr not in snapshot.unresolved_nacl_rules:
+                        snapshot.unresolved_nacl_rules.append(addr)
                 continue
             direction = "egress" if bool(values.get("egress", False)) else "ingress"
             nacl_rule = NACLRule(
@@ -509,7 +559,10 @@ def _build_snapshot_from_resources(
             raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
             resolved_rt = snapshot.resolve_ref(raw_rt)
             dest = values.get("destination_cidr_block") or values.get("destination_ipv6_cidr_block")
-            if resolved_rt and resolved_rt in snapshot.route_tables and dest:
+            if not raw_rt:
+                if addr not in snapshot.unresolved_routes:
+                    snapshot.unresolved_routes.append(addr)
+            elif resolved_rt and resolved_rt in snapshot.route_tables and dest:
                 igw = _resolve_field_ref(values, "gateway_id", addr, config_refs)
                 nat = _resolve_field_ref(values, "nat_gateway_id", addr, config_refs)
                 pcx = _resolve_field_ref(values, "vpc_peering_connection_id", addr, config_refs)
@@ -810,9 +863,16 @@ def _apply_after_unknown(
                         sg.unknown_fields.add(direction)
                         for k in effective_bad:
                             sg.unknown_fields.add(f"{addr}.{k}")
+                else:
+                    # Standalone SG rule with unknown attributes whose target SG cannot be determined
+                    entry = (addr, direction if direction in ("ingress", "egress") else "unknown")
+                    if entry not in snapshot.unresolved_sg_rules:
+                        snapshot.unresolved_sg_rules.append(entry)
 
             elif rtype == "aws_network_acl_rule":
                 bad_keys = sorted(k for k in _NACL_RULE_UNKNOWN_KEYS if k in au and _has_unknown_value(au[k]))
+                if not bad_keys:
+                    continue
                 raw_nacl_ref = _resolve_field_ref(values, "network_acl_id", addr, config_refs)
                 resolved_nacl = snapshot.resolve_ref(raw_nacl_ref)
                 if resolved_nacl and resolved_nacl in snapshot.nacls:
@@ -821,9 +881,14 @@ def _apply_after_unknown(
                         nacl = snapshot.nacls[resolved_nacl]
                         for k in effective_bad:
                             nacl.unknown_fields.add(f"{addr}.{k}")
+                else:
+                    if addr not in snapshot.unresolved_nacl_rules:
+                        snapshot.unresolved_nacl_rules.append(addr)
 
             elif rtype == "aws_route":
                 bad_keys = sorted(k for k in _ROUTE_UNKNOWN_KEYS if k in au and _has_unknown_value(au[k]))
+                if not bad_keys:
+                    continue
                 raw_rt_ref = _resolve_field_ref(values, "route_table_id", addr, config_refs)
                 resolved_rt = snapshot.resolve_ref(raw_rt_ref)
                 if resolved_rt and resolved_rt in snapshot.route_tables:
@@ -836,6 +901,9 @@ def _apply_after_unknown(
                         rt = snapshot.route_tables[resolved_rt]
                         for k in effective_bad:
                             rt.unknown_fields.add(f"{addr}.{k}")
+                else:
+                    if addr not in snapshot.unresolved_routes:
+                        snapshot.unresolved_routes.append(addr)
 
 
 _TERRAFORM_PLAN_SECTIONS: frozenset[str] = frozenset(
@@ -843,39 +911,228 @@ _TERRAFORM_PLAN_SECTIONS: frozenset[str] = frozenset(
 )
 
 
+def _validate_supported_resource_values(
+    rtype: str, values: dict[str, Any], ctx: str
+) -> None:
+    """Validate critical structural field types on supported AWS networking resources."""
+    if rtype == "aws_security_group":
+        for direction in ("ingress", "egress"):
+            rules = values.get(direction)
+            if rules is not None:
+                if not isinstance(rules, list):
+                    raise InvalidTerraformPlanError(
+                        f"Invalid Terraform plan {ctx}: `{direction}` must be a list."
+                    )
+                for idx, rule in enumerate(rules):
+                    if not isinstance(rule, dict):
+                        raise InvalidTerraformPlanError(
+                            f"Invalid Terraform plan {ctx}: `{direction}[{idx}]` must be an object."
+                        )
+                    for list_key in ("cidr_blocks", "ipv6_cidr_blocks", "security_groups"):
+                        lv = rule.get(list_key)
+                        if lv is not None and not isinstance(lv, list):
+                            raise InvalidTerraformPlanError(
+                                f"Invalid Terraform plan {ctx}: `{direction}[{idx}].{list_key}` must be a list."
+                            )
+    elif rtype == "aws_security_group_rule":
+        for list_key in ("cidr_blocks", "ipv6_cidr_blocks"):
+            lv = values.get(list_key)
+            if lv is not None and not isinstance(lv, list):
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan {ctx}: `{list_key}` must be a list."
+                )
+    elif rtype in ("aws_network_acl", "aws_default_network_acl"):
+        sids = values.get("subnet_ids")
+        if sids is not None and not isinstance(sids, list):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan {ctx}: `subnet_ids` must be a list."
+            )
+        for direction in ("ingress", "egress"):
+            rules = values.get(direction)
+            if rules is not None:
+                if not isinstance(rules, list):
+                    raise InvalidTerraformPlanError(
+                        f"Invalid Terraform plan {ctx}: `{direction}` must be a list."
+                    )
+                for idx, rule in enumerate(rules):
+                    if not isinstance(rule, dict):
+                        raise InvalidTerraformPlanError(
+                            f"Invalid Terraform plan {ctx}: `{direction}[{idx}]` must be an object."
+                        )
+    elif rtype == "aws_route_table":
+        routes = values.get("route")
+        if routes is not None:
+            if not isinstance(routes, list):
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan {ctx}: `route` must be a list."
+                )
+            for idx, r in enumerate(routes):
+                if not isinstance(r, dict):
+                    raise InvalidTerraformPlanError(
+                        f"Invalid Terraform plan {ctx}: `route[{idx}]` must be an object."
+                    )
+
+
+def _validate_module_obj(mod: Any, label: str, path: str) -> None:
+    """Recursively validate Terraform module JSON structure (`resources` and `child_modules`)."""
+    if not isinstance(mod, dict):
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: `{path}` must be a JSON object."
+        )
+    if "resources" in mod and mod["resources"] is not None:
+        if not isinstance(mod["resources"], list):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `{path}.resources` must be a JSON array."
+            )
+        for idx, res in enumerate(mod["resources"]):
+            rpath = f"{path}.resources[{idx}]"
+            if not isinstance(res, dict):
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `{rpath}` must be a JSON object."
+                )
+            addr = res.get("address")
+            rtype = res.get("type")
+            if not isinstance(addr, str) or not addr.strip():
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `{rpath}.address` must be a non-empty string."
+                )
+            if not isinstance(rtype, str) or not rtype.strip():
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `{rpath}.type` must be a non-empty string."
+                )
+            if "values" in res and res["values"] is not None:
+                if not isinstance(res["values"], dict):
+                    raise InvalidTerraformPlanError(
+                        f"Invalid Terraform plan `{label}`: `{rpath}.values` must be a JSON object."
+                    )
+                if rtype in SUPPORTED_RESOURCE_TYPES:
+                    _validate_supported_resource_values(
+                        rtype, res["values"], f"`{label}` ({rpath} `{addr}`)"
+                    )
+    if "child_modules" in mod and mod["child_modules"] is not None:
+        if not isinstance(mod["child_modules"], list):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `{path}.child_modules` must be a JSON array."
+            )
+        for idx, child in enumerate(mod["child_modules"]):
+            _validate_module_obj(child, label, f"{path}.child_modules[{idx}]")
+
+
 def validate_terraform_plan_dict(plan: Any, label: str = "<plan>") -> None:
-    """Strictly validate that `plan` is a non-empty, non-errored Terraform/OpenTofu plan JSON structure."""
+    """Strictly validate that `plan` is a non-empty, complete, non-errored Terraform/OpenTofu plan JSON structure."""
     if not isinstance(plan, dict) or not plan:
         raise InvalidTerraformPlanError(
             f"Invalid Terraform plan `{label}`: expected a non-empty JSON object from `terraform show -json`."
         )
+    if "errored" in plan and not isinstance(plan["errored"], bool):
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: `errored` must be a boolean."
+        )
     if plan.get("errored") is True:
         raise InvalidTerraformPlanError(
             f"Invalid Terraform plan `{label}`: plan has `errored: true` (upstream `terraform plan` failed)."
+        )
+    if "complete" in plan and not isinstance(plan["complete"], bool):
+        raise InvalidTerraformPlanError(
+            f"Invalid Terraform plan `{label}`: `complete` must be a boolean."
+        )
+    if plan.get("complete") is False:
+        raise InvalidTerraformPlanError(
+            f"Incomplete Terraform plan `{label}`: plan has `complete: false` "
+            f"(e.g., partial/targeted plan or unfinished run) and cannot guarantee full network verification."
         )
     if "format_version" in plan and not isinstance(plan["format_version"], str):
         raise InvalidTerraformPlanError(
             f"Invalid Terraform plan `{label}`: `format_version` must be a string."
         )
     if "planned_values" in plan and plan["planned_values"] is not None:
-        if not isinstance(plan["planned_values"], dict):
+        pv = plan["planned_values"]
+        if not isinstance(pv, dict):
             raise InvalidTerraformPlanError(
                 f"Invalid Terraform plan `{label}`: `planned_values` must be a JSON object."
             )
+        if "root_module" in pv and pv["root_module"] is not None:
+            _validate_module_obj(pv["root_module"], label, "planned_values.root_module")
+        if "values" in pv and pv["values"] is not None:
+            if not isinstance(pv["values"], dict):
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `planned_values.values` must be a JSON object."
+                )
+            if "root_module" in pv["values"] and pv["values"]["root_module"] is not None:
+                _validate_module_obj(
+                    pv["values"]["root_module"], label, "planned_values.values.root_module"
+                )
     if "prior_state" in plan and plan["prior_state"] is not None:
-        if not isinstance(plan["prior_state"], dict):
+        ps = plan["prior_state"]
+        if not isinstance(ps, dict):
             raise InvalidTerraformPlanError(
                 f"Invalid Terraform plan `{label}`: `prior_state` must be a JSON object."
             )
+        if "values" in ps and ps["values"] is not None:
+            if not isinstance(ps["values"], dict):
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `prior_state.values` must be a JSON object."
+                )
+            if "root_module" in ps["values"] and ps["values"]["root_module"] is not None:
+                _validate_module_obj(
+                    ps["values"]["root_module"], label, "prior_state.values.root_module"
+                )
     if "resource_changes" in plan and plan["resource_changes"] is not None:
-        if not isinstance(plan["resource_changes"], list):
+        rcs = plan["resource_changes"]
+        if not isinstance(rcs, list):
             raise InvalidTerraformPlanError(
                 f"Invalid Terraform plan `{label}`: `resource_changes` must be a JSON array."
             )
+        for idx, rc in enumerate(rcs):
+            rc_path = f"resource_changes[{idx}]"
+            if not isinstance(rc, dict):
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `{rc_path}` must be a JSON object."
+                )
+            addr = rc.get("address")
+            rtype = rc.get("type")
+            if not isinstance(addr, str) or not addr.strip():
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `{rc_path}.address` must be a non-empty string."
+                )
+            if not isinstance(rtype, str) or not rtype.strip():
+                raise InvalidTerraformPlanError(
+                    f"Invalid Terraform plan `{label}`: `{rc_path}.type` must be a non-empty string."
+                )
+            if "change" in rc and rc["change"] is not None:
+                ch = rc["change"]
+                if not isinstance(ch, dict):
+                    raise InvalidTerraformPlanError(
+                        f"Invalid Terraform plan `{label}`: `{rc_path}.change` must be a JSON object."
+                    )
+                if "actions" in ch and ch["actions"] is not None and not isinstance(ch["actions"], list):
+                    raise InvalidTerraformPlanError(
+                        f"Invalid Terraform plan `{label}`: `{rc_path}.change.actions` must be a list."
+                    )
+                for side in ("before", "after"):
+                    if side in ch and ch[side] is not None:
+                        if not isinstance(ch[side], dict):
+                            raise InvalidTerraformPlanError(
+                                f"Invalid Terraform plan `{label}`: `{rc_path}.change.{side}` must be a JSON object."
+                            )
+                        if rtype in SUPPORTED_RESOURCE_TYPES:
+                            _validate_supported_resource_values(
+                                rtype, ch[side], f"`{label}` ({rc_path}.change.{side} `{addr}`)"
+                            )
+                if "after_unknown" in ch and ch["after_unknown"] is not None:
+                    if not isinstance(ch["after_unknown"], (dict, bool)):
+                        raise InvalidTerraformPlanError(
+                            f"Invalid Terraform plan `{label}`: `{rc_path}.change.after_unknown` must be an object or boolean."
+                        )
     if "configuration" in plan and plan["configuration"] is not None:
-        if not isinstance(plan["configuration"], dict):
+        cfg = plan["configuration"]
+        if not isinstance(cfg, dict):
             raise InvalidTerraformPlanError(
                 f"Invalid Terraform plan `{label}`: `configuration` must be a JSON object."
+            )
+        if "root_module" in cfg and cfg["root_module"] is not None and not isinstance(cfg["root_module"], dict):
+            raise InvalidTerraformPlanError(
+                f"Invalid Terraform plan `{label}`: `configuration.root_module` must be a JSON object."
             )
 
     has_valid_section = (
@@ -922,10 +1179,10 @@ def parse_plan_dicts(
         all_changes.extend(rchanges)
         merged_after_unknown.update(_extract_after_unknown_map(rchanges, ns))
 
-        prior_root = (plan.get("prior_state") or {}).get("values", {}).get("root_module")
+        prior_root = ((plan.get("prior_state") or {}).get("values") or {}).get("root_module")
         planned_root = (plan.get("planned_values") or {}).get("root_module")
         if planned_root is None:
-            planned_root = (plan.get("planned_values") or {}).get("values", {}).get("root_module")
+            planned_root = ((plan.get("planned_values") or {}).get("values") or {}).get("root_module")
 
         before_res = _collect_module_resources(prior_root)
         if not before_res and rchanges:

@@ -264,19 +264,70 @@ def _find_subnet_nacl(
     subnet: Subnet,
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
-) -> tuple[str | None, EffectiveNACL | None]:
-    """Locate the explicit NetworkACL associated with `subnet` (if any).
+) -> tuple[str | None, EffectiveNACL | None, str | None]:
+    """Locate the NetworkACL governing `subnet`, returning `(addr, effective_nacl, unknown_reason)`.
 
-    An explicitly associated custom NACL with zero rules denies all traffic in AWS
-    via its implicit catch-all DENY, so we return it even when `nacl.rules` is empty.
+    Precedence matches AWS:
+      1. Explicit custom `aws_network_acl` association (even when empty -> implicit catch-all DENY).
+      2. Explicit `subnet_ids` listing on an `aws_default_network_acl`.
+      3. Modeled `aws_default_network_acl` belonging to the subnet's VPC (fallback for unassociated subnets).
+      4. If a modeled `aws_default_network_acl` exists without a resolvable VPC (or subnet lacks `vpc_id`),
+         fail closed with an `unknown_reason`.
     """
+    # 1. Explicit non-default NACL association takes precedence in AWS
     for addr, nacl in sorted(snapshot.nacls.items()):
+        if nacl.is_default:
+            continue
         if subnet.address in nacl.subnet_refs or (
             subnet.subnet_id and subnet.subnet_id in nacl.subnet_refs
         ):
             if addr in nacls:
-                return addr, nacls[addr]
-    return None, None
+                return addr, nacls[addr], None
+
+    # 2. Explicit subnet listing on aws_default_network_acl
+    for addr, nacl in sorted(snapshot.nacls.items()):
+        if not nacl.is_default:
+            continue
+        if subnet.address in nacl.subnet_refs or (
+            subnet.subnet_id and subnet.subnet_id in nacl.subnet_refs
+        ):
+            if addr in nacls:
+                return addr, nacls[addr], None
+
+    # 3. VPC-level aws_default_network_acl fallback for subnets without an explicit custom NACL
+    default_nacls = [
+        (addr, nacl) for addr, nacl in sorted(snapshot.nacls.items()) if nacl.is_default
+    ]
+    if default_nacls:
+        sub_vpc = snapshot.resolve_ref(subnet.vpc_ref)
+        if sub_vpc:
+            matched_defaults = [
+                (addr, nacl)
+                for addr, nacl in default_nacls
+                if snapshot.resolve_ref(nacl.vpc_ref) == sub_vpc
+            ]
+            if len(matched_defaults) == 1:
+                addr = matched_defaults[0][0]
+                if addr in nacls:
+                    return addr, nacls[addr], None
+            elif len(matched_defaults) > 1:
+                addrs = ", ".join(a for a, _ in matched_defaults)
+                return (
+                    None,
+                    None,
+                    f"Ambiguous default Network ACLs ({addrs}) modeled for VPC `{sub_vpc}`.",
+                )
+        unresolved_defaults = [addr for addr, nacl in default_nacls if not snapshot.resolve_ref(nacl.vpc_ref)]
+        if unresolved_defaults or not sub_vpc:
+            addrs = ", ".join(unresolved_defaults or [a for a, _ in default_nacls])
+            return (
+                None,
+                None,
+                f"Indeterminate NACL policy for `{_subnet_display_name(subnet)}`: modeled default NACL(s) "
+                f"`{addrs}` cannot be unambiguously matched to the subnet's VPC.",
+            )
+
+    return None, None, None
 
 
 def _compute_igw_routed_public_ips(
@@ -397,6 +448,16 @@ def _internet_to_subnet_flows(
     (e.g., no associated Route Table and no VPC main Route Table modeled, or `after_unknown` values).
     """
     rt = _find_subnet_route_table(subnet, snapshot)
+    if snapshot.unresolved_routes:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate routing for `{_subnet_display_name(subnet)}`: route(s) "
+                f"`{', '.join(snapshot.unresolved_routes[:3])}` have unresolvable `route_table_id`."
+            ),
+            is_unknown=True,
+        )
+
     if rt is None:
         return _SubnetInternetEval(
             allowed_space=FlowSpace.empty(),
@@ -436,7 +497,22 @@ def _internet_to_subnet_flows(
         route_notes.append("IPv6 via IGW")
 
     candidate = FlowSpace.from_rule("all", routed_public_ips, PortSet.all())
-    nacl_addr, eff_nacl = _find_subnet_nacl(subnet, snapshot, nacls)
+    if snapshot.unresolved_nacl_rules:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate NACL policy for `{_subnet_display_name(subnet)}`: NACL rule(s) "
+                f"`{', '.join(snapshot.unresolved_nacl_rules[:3])}` have unresolvable `network_acl_id`."
+            ),
+            is_unknown=True,
+        )
+    nacl_addr, eff_nacl, nacl_unknown_reason = _find_subnet_nacl(subnet, snapshot, nacls)
+    if nacl_unknown_reason is not None:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=nacl_unknown_reason,
+            is_unknown=True,
+        )
     if eff_nacl is None:
         return _SubnetInternetEval(
             allowed_space=candidate,
@@ -461,13 +537,14 @@ def _internet_to_subnet_flows(
     )
     if effective.is_empty():
         empty_note = (
-            " (empty custom NACL enforces AWS implicit catch-all DENY)"
+            " (empty NACL enforces AWS implicit catch-all DENY)"
             if nacl_obj and not nacl_obj.rules
             else " (ingress deny or missing stateless egress return ports 1024-65535)"
         )
+        nacl_kind = "default NACL" if (nacl_obj and nacl_obj.is_default) else "custom NACL"
         return _SubnetInternetEval(
             allowed_space=FlowSpace.empty(),
-            reason=f"Blocked by custom NACL `{nacl_addr}`{empty_note}.",
+            reason=f"Blocked by {nacl_kind} `{nacl_addr}`{empty_note}.",
             is_unknown=False,
         )
     return _SubnetInternetEval(
@@ -495,9 +572,27 @@ def _check_subnet_to_subnet(
 
     src_vpc = snapshot.resolve_ref(src_sub.vpc_ref)
     dst_vpc = snapshot.resolve_ref(dst_sub.vpc_ref)
+    if not src_vpc or not dst_vpc:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate routing between `{_subnet_display_name(src_sub)}` and "
+                f"`{_subnet_display_name(dst_sub)}`: missing subnet `vpc_id`."
+            ),
+        )
 
-    same_vpc = bool(src_vpc and dst_vpc and src_vpc == dst_vpc)
+    same_vpc = src_vpc == dst_vpc
     if not same_vpc:
+        if snapshot.unresolved_routes:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate cross-VPC routing: route(s) "
+                    f"`{', '.join(snapshot.unresolved_routes[:3])}` have unresolvable `route_table_id`."
+                ),
+            )
         src_rt = _find_subnet_route_table(src_sub, snapshot)
         dst_rt = _find_subnet_route_table(dst_sub, snapshot)
         if src_rt is None or dst_rt is None:
@@ -526,12 +621,68 @@ def _check_subnet_to_subnet(
                     f"`{_subnet_display_name(dst_sub)}` are in different VPCs without bidirectional peering routes."
                 ),
             )
+        fwd_pcx_ref = snapshot.resolve_ref(fwd_r.target_ref)
+        rev_pcx_ref = snapshot.resolve_ref(rev_r.target_ref)
+        if not fwd_pcx_ref or not rev_pcx_ref or fwd_pcx_ref != rev_pcx_ref:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Blocked by routing: forward route targets peering `{fwd_r.target_ref}` while "
+                    f"reverse route targets `{rev_r.target_ref}` (mismatched peering connections)."
+                ),
+            )
+        pcx = snapshot.vpc_peerings.get(fwd_pcx_ref)
+        if pcx is None:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate VPC peering `{fwd_r.target_ref}` between `{src_vpc}` and `{dst_vpc}`: "
+                    f"peering connection resource is not modeled in this plan."
+                ),
+            )
+        pcx_vpc = snapshot.resolve_ref(pcx.vpc_ref)
+        pcx_peer = snapshot.resolve_ref(pcx.peer_vpc_ref)
+        if not pcx_vpc or not pcx_peer:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate VPC peering `{pcx.address}`: `vpc_id` or `peer_vpc_id` is unknown at plan time."
+                ),
+            )
+        if {pcx_vpc, pcx_peer} != {src_vpc, dst_vpc}:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNREACHABLE,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Blocked by routing: peering connection `{pcx.address}` connects `{pcx_vpc}` and "
+                    f"`{pcx_peer}`, not `{src_vpc}` and `{dst_vpc}`."
+                ),
+            )
+
+    if snapshot.unresolved_nacl_rules:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate subnet NACL evaluation: NACL rule(s) "
+                f"`{', '.join(snapshot.unresolved_nacl_rules[:3])}` have unresolvable `network_acl_id`."
+            ),
+        )
 
     src_ips = IPSet.from_cidr(src_sub.cidr_block)
     dst_ips = IPSet.from_cidr(dst_sub.cidr_block)
 
     # Check source subnet NACL egress (to dst_ips) & return ingress (from dst_ips)
-    src_nacl_addr, src_nacl = _find_subnet_nacl(src_sub, snapshot, nacls)
+    src_nacl_addr, src_nacl, src_nacl_unk = _find_subnet_nacl(src_sub, snapshot, nacls)
+    if src_nacl_unk is not None:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=src_nacl_unk,
+        )
     out_query = FlowSpace.from_rule(norm_proto, dst_ips, req_ports)
     if src_nacl is not None:
         if src_nacl_addr and snapshot.nacls.get(src_nacl_addr) and snapshot.nacls[src_nacl_addr].unknown_fields:
@@ -553,7 +704,13 @@ def _check_subnet_to_subnet(
         out_eff = out_query
 
     # Check destination subnet NACL ingress (from src_ips) & return egress (to src_ips)
-    dst_nacl_addr, dst_nacl = _find_subnet_nacl(dst_sub, snapshot, nacls)
+    dst_nacl_addr, dst_nacl, dst_nacl_unk = _find_subnet_nacl(dst_sub, snapshot, nacls)
+    if dst_nacl_unk is not None:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=dst_nacl_unk,
+        )
     in_query = FlowSpace.from_rule(norm_proto, src_ips, req_ports)
     if dst_nacl is not None:
         if dst_nacl_addr and snapshot.nacls.get(dst_nacl_addr) and snapshot.nacls[dst_nacl_addr].unknown_fields:
@@ -652,9 +809,25 @@ def _check_subnet_to_subnet(
 # ---------------------------------------------------------------------------
 
 
+def _collect_sg_pairs_of_interest(snapshot: NetworkSnapshot) -> set[tuple[str, str]]:
+    """Collect all (src_sg, dst_sg) pairs explicitly referenced by SG rules in `snapshot`."""
+    pairs: set[tuple[str, str]] = set()
+    for sg in snapshot.security_groups.values():
+        for rule in sg.rules:
+            if rule.referenced_sg_ref and rule.referenced_sg_ref in snapshot.security_groups:
+                if rule.direction == "ingress":
+                    pairs.add((rule.referenced_sg_ref, sg.address))
+                else:
+                    pairs.add((sg.address, rule.referenced_sg_ref))
+            if rule.self_ref:
+                pairs.add((sg.address, sg.address))
+    return pairs
+
+
 def _collect_edges(
     snapshot: NetworkSnapshot,
     nacls: dict[str, EffectiveNACL],
+    extra_sg_pairs: set[tuple[str, str]] | None = None,
 ) -> tuple[dict[tuple[str, str], FlowSpace], dict[tuple[str, str], tuple[FlowSpace, str]]]:
     """Build normalized effective definite and uncertain edge maps for 3-state diffing."""
     edges: dict[tuple[str, str], FlowSpace] = {}
@@ -678,19 +851,16 @@ def _collect_edges(
                 edges[key] = edges[key].union(fs) if key in edges else fs
 
     # 2. Security Group -> Security Group edges (definite + uncertain)
+    # Evaluate the shared pair universe across both snapshots so CIDR-based replacements
+    # never produce false REMOVED or OPENED diffs.
     uncertain_edges: dict[tuple[str, str], tuple[FlowSpace, str]] = {}
-    sg_pairs_of_interest: set[tuple[str, str]] = set()
-    for sg in sgs:
-        for rule in sg.rules:
-            if rule.referenced_sg_ref and rule.referenced_sg_ref in snapshot.security_groups:
-                if rule.direction == "ingress":
-                    sg_pairs_of_interest.add((rule.referenced_sg_ref, sg.address))
-                else:
-                    sg_pairs_of_interest.add((sg.address, rule.referenced_sg_ref))
-            if rule.self_ref:
-                sg_pairs_of_interest.add((sg.address, sg.address))
+    sg_pairs_of_interest = _collect_sg_pairs_of_interest(snapshot)
+    if extra_sg_pairs:
+        sg_pairs_of_interest |= extra_sg_pairs
 
     for src_addr, dst_addr in sorted(sg_pairs_of_interest):
+        if src_addr not in snapshot.security_groups or dst_addr not in snapshot.security_groups:
+            continue
         src_sg = snapshot.security_groups[src_addr]
         dst_sg = snapshot.security_groups[dst_addr]
         sg_eval = _sg_to_sg_eval(src_sg, dst_sg, snapshot)
@@ -755,6 +925,17 @@ def _edge_is_indeterminate_in_after(
                 f"Cannot confirm change: Terraform `after_unknown` marks egress on `{src_sg.address}` "
                 f"unknown until apply ({', '.join(sorted(src_sg.unknown_fields))})."
             )
+    relevant_unresolved = [
+        addr
+        for addr, direction in after.unresolved_sg_rules
+        if direction in ("ingress", "unknown")
+        or (src_key != INTERNET_LABEL and src_key in after.security_groups and direction == "egress")
+    ]
+    if relevant_unresolved:
+        return (
+            f"Cannot confirm change: standalone Security Group rule(s) "
+            f"`{', '.join(relevant_unresolved[:3])}` have unresolvable `security_group_id`."
+        )
     return None
 
 
@@ -774,8 +955,9 @@ def compute_connectivity_diff(
       - Blocked -> Unknown      => INDETERMINATE
       - Unknown -> Blocked      => INDETERMINATE
     """
-    before_def, before_unc = _collect_edges(before, before_nacls)
-    after_def, after_unc = _collect_edges(after, after_nacls)
+    shared_sg_pairs = _collect_sg_pairs_of_interest(before) | _collect_sg_pairs_of_interest(after)
+    before_def, before_unc = _collect_edges(before, before_nacls, extra_sg_pairs=shared_sg_pairs)
+    after_def, after_unc = _collect_edges(after, after_nacls, extra_sg_pairs=shared_sg_pairs)
 
     all_keys = sorted(
         set(before_def.keys())
@@ -1038,6 +1220,18 @@ def check_path_reachability(
                     f"({', '.join(sorted(dst_sg.unknown_fields))})."
                 ),
             )
+        unresolved_in = [
+            addr for addr, direction in snapshot.unresolved_sg_rules if direction in ("ingress", "unknown")
+        ]
+        if unresolved_in:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate Security Group ingress on `{_sg_display_name(dst_sg)}`: "
+                    f"standalone rule(s) `{', '.join(unresolved_in[:3])}` have unresolvable `security_group_id`."
+                ),
+            )
         return PathCheckResult(
             status=ReachabilityStatus.UNREACHABLE,
             allowed_space=FlowSpace.empty(),
@@ -1091,6 +1285,16 @@ def check_path_reachability(
                     f"{sg_eval.uncertain_reason}"
                 ),
             )
+        if snapshot.unresolved_sg_rules:
+            unresolved_addrs = [addr for addr, _ in snapshot.unresolved_sg_rules]
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate SG-to-SG path `{_sg_display_name(src_sg)}` -> `{_sg_display_name(dst_sg)}`: "
+                    f"standalone rule(s) `{', '.join(unresolved_addrs[:3])}` have unresolvable `security_group_id`."
+                ),
+            )
         return PathCheckResult(
             status=ReachabilityStatus.UNREACHABLE,
             allowed_space=FlowSpace.empty(),
@@ -1141,6 +1345,18 @@ def check_path_reachability(
                 f"Indeterminate Security Group ingress on `{_sg_display_name(dst_sg)}`: "
                 f"Terraform `after_unknown` marks ingress attribute(s) unknown until apply "
                 f"({', '.join(sorted(dst_sg.unknown_fields))})."
+            ),
+        )
+    unresolved_in = [
+        addr for addr, direction in snapshot.unresolved_sg_rules if direction in ("ingress", "unknown")
+    ]
+    if unresolved_in:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate Security Group ingress on `{_sg_display_name(dst_sg)}`: "
+                f"standalone rule(s) `{', '.join(unresolved_in[:3])}` have unresolvable `security_group_id`."
             ),
         )
     return PathCheckResult(

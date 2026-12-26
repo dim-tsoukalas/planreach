@@ -96,6 +96,7 @@ class NetworkACL:
     subnet_refs: list[str] = field(default_factory=list)
     rules: list[NACLRule] = field(default_factory=list)
     unknown_fields: set[str] = field(default_factory=set)
+    is_default: bool = False
 
 
 @dataclass
@@ -133,6 +134,9 @@ class NetworkSnapshot:
     nat_gateways: dict[str, NATGateway] = field(default_factory=dict)
     vpc_peerings: dict[str, VPCPeering] = field(default_factory=dict)
     external_sg_refs: set[str] = field(default_factory=set)
+    unresolved_sg_rules: list[tuple[str, str]] = field(default_factory=list)  # (rule_address, direction)
+    unresolved_nacl_rules: list[str] = field(default_factory=list)  # rule_address
+    unresolved_routes: list[str] = field(default_factory=list)  # route_address
 
     # Reverse lookup maps (AWS cloud ID -> canonical Terraform address)
     id_to_address: dict[str, str] = field(default_factory=dict)

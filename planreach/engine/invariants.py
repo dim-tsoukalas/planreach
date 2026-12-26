@@ -101,6 +101,10 @@ def load_invariants_yaml(path: str | Path) -> list[dict[str, Any]]:
             raise ValueError(f"Invalid YAML syntax in {file_path}: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("invariants"), list):
         raise ValueError(f"Invalid invariants YAML format in {file_path}: expected top-level 'invariants:' list.")
+    if len(data["invariants"]) == 0:
+        raise ValueError(
+            f"Invalid invariants YAML in {file_path}: `invariants` list is empty (must contain at least one assertion)."
+        )
     unknown_top = sorted(str(k) for k in data.keys() if k not in _ALLOWED_TOP_LEVEL_KEYS)
     if unknown_top:
         raise ValueError(

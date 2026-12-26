@@ -13,7 +13,7 @@ Supports:
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from planreach.engine.nacl_conflicts import EffectiveNACL
 from planreach.models.flow import (
@@ -330,17 +330,31 @@ def _find_subnet_nacl(
     return None, None, None
 
 
+_UNSUPPORTED_ROUTE_TARGETS: frozenset[str] = frozenset(
+    {
+        "transit_gateway",
+        "vpc_endpoint",
+        "eni",
+        "egress_only_igw",
+        "vpn_gateway",
+        "unsupported_target",
+        "other",
+    }
+)
+
+
 def _compute_igw_routed_public_ips(
     rt: RouteTable,
     subnet: Subnet,
     snapshot: NetworkSnapshot,
-) -> IPSet:
-    """Compute exact public IPv4/IPv6 space routed via an IGW using AWS longest-prefix precedence.
+) -> tuple[IPSet, IPSet, list[str]]:
+    """Compute public IPv4/IPv6 space routed via IGW vs. unsupported targets using longest-prefix precedence.
 
+    Returns `(igw_routed_public, unsupported_routed_public, unsupported_target_labels)`.
     Handles split equivalent routes (e.g., 0.0.0.0/1 -> igw-1 + 128.0.0.0/1 -> igw-1),
     dual-stack IPv6 routes, and more-specific non-IGW override routes accurately.
     """
-    entries: list[tuple[int, str, IPSet]] = []
+    entries: list[tuple[int, str, str, IPSet]] = []
 
     # Implicit VPC local route always has highest precedence for VPC CIDR
     resolved_vpc = snapshot.resolve_ref(subnet.vpc_ref)
@@ -350,7 +364,7 @@ def _compute_igw_routed_public_ips(
             if local_cidr:
                 try:
                     net = ipaddress.ip_network(local_cidr, strict=False)
-                    entries.append((net.prefixlen + 1000, "local", IPSet.from_cidr(local_cidr)))
+                    entries.append((net.prefixlen + 1000, "local", "local", IPSet.from_cidr(local_cidr)))
                 except ValueError:
                     pass
 
@@ -359,21 +373,31 @@ def _compute_igw_routed_public_ips(
             net = ipaddress.ip_network(route.destination_cidr, strict=False)
         except ValueError:
             continue
-        entries.append((net.prefixlen, route.target_type, IPSet.from_cidr(route.destination_cidr)))
+        entries.append(
+            (net.prefixlen, route.target_type, route.target_ref, IPSet.from_cidr(route.destination_cidr))
+        )
 
     # Longest prefix first (most specific route wins in AWS)
     entries.sort(key=lambda item: item[0], reverse=True)
 
     covered = IPSet.empty()
     igw_routed = IPSet.empty()
-    for _, target_type, r_ips in entries:
+    unsupported_routed = IPSet.empty()
+    unsupported_labels: list[str] = []
+    for _, target_type, target_ref, r_ips in entries:
         effective = r_ips.subtract(covered)
         if not effective.is_empty():
             if target_type == "igw":
                 igw_routed = igw_routed.union(effective)
+            elif target_type in _UNSUPPORTED_ROUTE_TARGETS:
+                unsupported_routed = unsupported_routed.union(effective)
+                lbl = f"{target_type}:{target_ref}"
+                if lbl not in unsupported_labels:
+                    unsupported_labels.append(lbl)
             covered = covered.union(effective)
 
-    return igw_routed.intersect(IPSet.public_internet())
+    pub = IPSet.public_internet()
+    return igw_routed.intersect(pub), unsupported_routed.intersect(pub), unsupported_labels
 
 
 def _longest_prefix_route(rt: RouteTable | None, dest_cidr: str) -> Route | None:
@@ -404,30 +428,55 @@ def _apply_stateless_nacl_bidirectional(
     candidate: FlowSpace,
     fwd_allow: FlowSpace,
     rev_allow: FlowSpace,
-) -> FlowSpace:
-    """Filter `candidate` through NACL forward allow AND verify stateless return-port coverage."""
+) -> tuple[FlowSpace, FlowSpace, list[str]]:
+    """Filter `candidate` through NACL forward allow AND classify stateless return-port coverage.
+
+    Returns `(full_allowed, partial_allowed, partial_notes)`:
+      - `full_allowed`: flows with complete ephemeral return coverage (`1024-65535`) or non-TCP/UDP.
+      - `partial_allowed`: TCP/UDP flows whose reverse NACL allows only a strict subset of `1024-65535`.
+    """
     fwd_allowed = candidate.intersect(fwd_allow)
     if fwd_allowed.is_empty():
-        return FlowSpace.empty()
+        return FlowSpace.empty(), FlowSpace.empty(), []
 
     ephemeral = PortSet.ephemeral_aws()
-    surviving: list[FlowRect] = []
+    full_rects: list[FlowRect] = []
+    partial_rects: list[FlowRect] = []
+    partial_notes: list[str] = []
+
     for rect in fwd_allowed.rects:
         if rect.protocol not in ("tcp", "udp"):
-            surviving.append(rect)
+            full_rects.append(rect)
             continue
-        # Return traffic for TCP/UDP flows requires ephemeral ports (1024-65535) in reverse direction
         rev_probe = FlowSpace([FlowRect(rect.protocol, rect.ips, ephemeral)])
         rev_matched = rev_probe.intersect(rev_allow)
-        if not rev_matched.is_empty():
-            # Keep only the IP subset that actually has return-path coverage
-            return_ips = IPSet.empty()
-            for r_rect in rev_matched.rects:
-                return_ips = return_ips.union(r_rect.ips)
-            kept_ips = rect.ips.intersect(return_ips)
-            if not kept_ips.is_empty():
-                surviving.append(FlowRect(rect.protocol, kept_ips, rect.ports))
-    return FlowSpace(surviving)
+        if rev_matched.is_empty():
+            continue
+
+        missing = rev_probe.subtract(rev_allow)
+        if missing.is_empty():
+            full_rects.append(rect)
+            continue
+
+        missing_ips = IPSet.empty()
+        for m_rect in missing.rects:
+            missing_ips = missing_ips.union(m_rect.ips)
+        return_ips = IPSet.empty()
+        covered_ports = PortSet.empty()
+        for r_rect in rev_matched.rects:
+            return_ips = return_ips.union(r_rect.ips)
+            covered_ports = covered_ports.union(r_rect.ports)
+
+        full_ips = rect.ips.subtract(missing_ips)
+        if not full_ips.is_empty():
+            full_rects.append(FlowRect(rect.protocol, full_ips, rect.ports))
+
+        partial_ips = rect.ips.intersect(missing_ips).intersect(return_ips)
+        if not partial_ips.is_empty():
+            partial_rects.append(FlowRect(rect.protocol, partial_ips, rect.ports))
+            partial_notes.append(f"{rect.protocol} return ports {covered_ports.format()} (subset of 1024-65535)")
+
+    return FlowSpace(full_rects), FlowSpace(partial_rects), partial_notes
 
 
 @dataclass
@@ -435,6 +484,8 @@ class _SubnetInternetEval:
     allowed_space: FlowSpace
     reason: str
     is_unknown: bool = False
+    partial_space: FlowSpace = field(default_factory=FlowSpace.empty)
+    partial_reason: str = ""
 
 
 def _internet_to_subnet_flows(
@@ -447,7 +498,6 @@ def _internet_to_subnet_flows(
     Returns `is_unknown=True` when routing or NACL attributes cannot be determined from the plan
     (e.g., no associated Route Table and no VPC main Route Table modeled, or `after_unknown` values).
     """
-    rt = _find_subnet_route_table(subnet, snapshot)
     if snapshot.unresolved_routes:
         return _SubnetInternetEval(
             allowed_space=FlowSpace.empty(),
@@ -457,14 +507,32 @@ def _internet_to_subnet_flows(
             ),
             is_unknown=True,
         )
+    if snapshot.unresolved_rt_associations:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate routing for `{_subnet_display_name(subnet)}`: route table association(s) "
+                f"`{', '.join(snapshot.unresolved_rt_associations[:3])}` could not be resolved."
+            ),
+            is_unknown=True,
+        )
 
+    rt = _find_subnet_route_table(subnet, snapshot)
     if rt is None:
+        default_rt_addrs = [
+            addr for addr, rtype in snapshot.unsupported_network_resources if rtype == "aws_default_route_table"
+        ]
+        default_rt_note = (
+            f" Plan defines unsupported `aws_default_route_table` ({', '.join(default_rt_addrs[:2])})."
+            if default_rt_addrs
+            else ""
+        )
         return _SubnetInternetEval(
             allowed_space=FlowSpace.empty(),
             reason=(
                 f"Indeterminate routing for `{_subnet_display_name(subnet)}`: no explicit "
                 f"`aws_route_table_association` or VPC main route table is modeled in this plan "
-                f"(AWS subnets without an explicit association inherit the VPC's main route table)."
+                f"(AWS subnets without an explicit association inherit the VPC's main route table).{default_rt_note}"
             ),
             is_unknown=True,
         )
@@ -479,8 +547,19 @@ def _internet_to_subnet_flows(
             is_unknown=True,
         )
 
-    routed_public_ips = _compute_igw_routed_public_ips(rt, subnet, snapshot)
+    routed_public_ips, unsupported_public_ips, unsupported_labels = _compute_igw_routed_public_ips(
+        rt, subnet, snapshot
+    )
     if routed_public_ips.is_empty():
+        if not unsupported_public_ips.is_empty():
+            return _SubnetInternetEval(
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate routing for `{_subnet_display_name(subnet)}`: Route Table `{rt.address}` "
+                    f"routes public traffic via unmodeled target(s) `{', '.join(unsupported_labels[:3])}`."
+                ),
+                is_unknown=True,
+            )
         return _SubnetInternetEval(
             allowed_space=FlowSpace.empty(),
             reason=(
@@ -497,6 +576,12 @@ def _internet_to_subnet_flows(
         route_notes.append("IPv6 via IGW")
 
     candidate = FlowSpace.from_rule("all", routed_public_ips, PortSet.all())
+    unsupported_space = (
+        FlowSpace.from_rule("all", unsupported_public_ips, PortSet.all())
+        if not unsupported_public_ips.is_empty()
+        else FlowSpace.empty()
+    )
+
     if snapshot.unresolved_nacl_rules:
         return _SubnetInternetEval(
             allowed_space=FlowSpace.empty(),
@@ -506,6 +591,16 @@ def _internet_to_subnet_flows(
             ),
             is_unknown=True,
         )
+    if snapshot.unresolved_nacl_associations:
+        return _SubnetInternetEval(
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate NACL policy for `{_subnet_display_name(subnet)}`: NACL association(s) "
+                f"`{', '.join(snapshot.unresolved_nacl_associations[:3])}` could not be resolved."
+            ),
+            is_unknown=True,
+        )
+
     nacl_addr, eff_nacl, nacl_unknown_reason = _find_subnet_nacl(subnet, snapshot, nacls)
     if nacl_unknown_reason is not None:
         return _SubnetInternetEval(
@@ -514,9 +609,29 @@ def _internet_to_subnet_flows(
             is_unknown=True,
         )
     if eff_nacl is None:
+        resolved_vpc = snapshot.resolve_ref(subnet.vpc_ref)
+        if not resolved_vpc or resolved_vpc not in snapshot.vpcs:
+            return _SubnetInternetEval(
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate NACL policy for `{_subnet_display_name(subnet)}`: no NACL is modeled "
+                    f"and parent VPC `{subnet.vpc_ref or '<missing>'}` is not defined in this plan "
+                    f"(cannot confirm unmodified AWS default allow-all NACL)."
+                ),
+                is_unknown=True,
+            )
         return _SubnetInternetEval(
             allowed_space=candidate,
-            reason=f"Routed ({', '.join(route_notes)}) with no custom NACL override (AWS default allow-all NACL).",
+            partial_space=unsupported_space,
+            partial_reason=(
+                f"Public traffic routed via unmodeled target(s) `{', '.join(unsupported_labels[:3])}`."
+                if unsupported_labels
+                else ""
+            ),
+            reason=(
+                f"Routed ({', '.join(route_notes)}) with unmanaged AWS default allow-all NACL "
+                f"for modeled VPC `{resolved_vpc}`."
+            ),
             is_unknown=False,
         )
 
@@ -532,10 +647,22 @@ def _internet_to_subnet_flows(
             is_unknown=True,
         )
 
-    effective = _apply_stateless_nacl_bidirectional(
+    full_eff, partial_eff, partial_notes = _apply_stateless_nacl_bidirectional(
         candidate, eff_nacl.ingress_allow, eff_nacl.egress_allow
     )
-    if effective.is_empty():
+    combined_partial = partial_eff.union(unsupported_space)
+    partial_reasons: list[str] = []
+    if partial_notes:
+        partial_reasons.append(
+            f"Partial ephemeral return coverage on NACL `{nacl_addr}` ({'; '.join(sorted(set(partial_notes))[:3])}): "
+            f"cannot guarantee full reachability or full isolation."
+        )
+    if unsupported_labels:
+        partial_reasons.append(
+            f"Public traffic routed via unmodeled target(s) `{', '.join(unsupported_labels[:3])}`."
+        )
+
+    if full_eff.is_empty() and combined_partial.is_empty():
         empty_note = (
             " (empty NACL enforces AWS implicit catch-all DENY)"
             if nacl_obj and not nacl_obj.rules
@@ -548,10 +675,49 @@ def _internet_to_subnet_flows(
             is_unknown=False,
         )
     return _SubnetInternetEval(
-        allowed_space=effective,
-        reason=f"Routed ({', '.join(route_notes)}) and permitted by NACL `{nacl_addr}` (forward + return).",
+        allowed_space=full_eff,
+        partial_space=combined_partial,
+        partial_reason=" ".join(partial_reasons),
+        reason=f"Routed ({', '.join(route_notes)}) and permitted by NACL `{nacl_addr}` (forward + full ephemeral return).",
         is_unknown=False,
     )
+
+
+def _check_same_vpc_route_override(
+    rt: RouteTable | None,
+    dest_cidr: str,
+    vpc_cidr: str | None,
+    direction_label: str,
+) -> str | None:
+    """Return an UNKNOWN reason if `rt` has unknown routes or a more-specific override of the VPC local route."""
+    if rt is None:
+        return None
+    if rt.unknown_fields:
+        return (
+            f"Indeterminate same-VPC {direction_label} routing: Route Table `{rt.address}` "
+            f"has plan-time unknown route attribute(s): {', '.join(sorted(rt.unknown_fields))}."
+        )
+    winning = _longest_prefix_route(rt, dest_cidr)
+    if winning is None or winning.target_type == "local":
+        return None
+    if not vpc_cidr:
+        return (
+            f"Indeterminate same-VPC {direction_label} routing: Route Table `{rt.address}` defines "
+            f"route `{winning.destination_cidr} -> {winning.target_type}:{winning.target_ref}` "
+            f"and VPC CIDR is unknown."
+        )
+    try:
+        r_net = ipaddress.ip_network(winning.destination_cidr, strict=False)
+        v_net = ipaddress.ip_network(vpc_cidr, strict=False)
+    except ValueError:
+        return None
+    if r_net.version == v_net.version and r_net.prefixlen > v_net.prefixlen:
+        return (
+            f"Indeterminate same-VPC {direction_label} routing: Route Table `{rt.address}` overrides "
+            f"the VPC local route (`{vpc_cidr}`) with more-specific route `{winning.destination_cidr}` "
+            f"-> `{winning.target_type}:{winning.target_ref}`."
+        )
+    return None
 
 
 def _check_subnet_to_subnet(
@@ -562,7 +728,7 @@ def _check_subnet_to_subnet(
     norm_proto: str,
     req_ports: PortSet,
 ) -> PathCheckResult:
-    """Verify subnet-to-subnet routing (local VPC or peering) and both subnets' associated NACLs."""
+    """Verify subnet-to-subnet routing (local VPC with override check, or peering) and both subnets' NACLs."""
     if not src_sub.cidr_block or not dst_sub.cidr_block:
         return PathCheckResult(
             status=ReachabilityStatus.UNKNOWN,
@@ -582,19 +748,59 @@ def _check_subnet_to_subnet(
             ),
         )
 
+    if snapshot.unresolved_routes:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate subnet routing: route(s) "
+                f"`{', '.join(snapshot.unresolved_routes[:3])}` have unresolvable `route_table_id`."
+            ),
+        )
+    if snapshot.unresolved_rt_associations:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate subnet routing: route table association(s) "
+                f"`{', '.join(snapshot.unresolved_rt_associations[:3])}` could not be resolved."
+            ),
+        )
+
     same_vpc = src_vpc == dst_vpc
-    if not same_vpc:
-        if snapshot.unresolved_routes:
+    src_rt = _find_subnet_route_table(src_sub, snapshot)
+    dst_rt = _find_subnet_route_table(dst_sub, snapshot)
+
+    if same_vpc:
+        default_rt_addrs = [
+            addr for addr, rtype in snapshot.unsupported_network_resources if rtype == "aws_default_route_table"
+        ]
+        if (src_rt is None or dst_rt is None) and default_rt_addrs:
             return PathCheckResult(
                 status=ReachabilityStatus.UNKNOWN,
                 allowed_space=FlowSpace.empty(),
                 reason=(
-                    f"Indeterminate cross-VPC routing: route(s) "
-                    f"`{', '.join(snapshot.unresolved_routes[:3])}` have unresolvable `route_table_id`."
+                    f"Indeterminate same-VPC routing: plan defines unsupported `aws_default_route_table` "
+                    f"(`{', '.join(default_rt_addrs[:2])}`) which may contain more-specific routing overrides."
                 ),
             )
-        src_rt = _find_subnet_route_table(src_sub, snapshot)
-        dst_rt = _find_subnet_route_table(dst_sub, snapshot)
+        vpc_obj = snapshot.vpcs.get(src_vpc)
+        vpc_cidr = vpc_obj.cidr_block if vpc_obj else None
+        fwd_override = _check_same_vpc_route_override(src_rt, dst_sub.cidr_block, vpc_cidr, "forward")
+        if fwd_override:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=fwd_override,
+            )
+        rev_override = _check_same_vpc_route_override(dst_rt, src_sub.cidr_block, vpc_cidr, "reverse")
+        if rev_override:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=rev_override,
+            )
+    else:
         if src_rt is None or dst_rt is None:
             return PathCheckResult(
                 status=ReachabilityStatus.UNKNOWN,
@@ -612,6 +818,22 @@ def _check_subnet_to_subnet(
             )
         fwd_r = _longest_prefix_route(src_rt, dst_sub.cidr_block)
         rev_r = _longest_prefix_route(dst_rt, src_sub.cidr_block)
+        if (fwd_r and fwd_r.target_type in _UNSUPPORTED_ROUTE_TARGETS) or (
+            rev_r and rev_r.target_type in _UNSUPPORTED_ROUTE_TARGETS
+        ):
+            targets = [
+                f"{r.target_type}:{r.target_ref}"
+                for r in (fwd_r, rev_r)
+                if r and r.target_type in _UNSUPPORTED_ROUTE_TARGETS
+            ]
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate cross-VPC routing: route uses unmodeled target(s) `{', '.join(targets)}` "
+                    f"(e.g., Transit Gateway, VPC Endpoint/Firewall, or ENI)."
+                ),
+            )
         if not (fwd_r and fwd_r.target_type == "peering" and rev_r and rev_r.target_type == "peering"):
             return PathCheckResult(
                 status=ReachabilityStatus.UNREACHABLE,
@@ -671,6 +893,15 @@ def _check_subnet_to_subnet(
                 f"`{', '.join(snapshot.unresolved_nacl_rules[:3])}` have unresolvable `network_acl_id`."
             ),
         )
+    if snapshot.unresolved_nacl_associations:
+        return PathCheckResult(
+            status=ReachabilityStatus.UNKNOWN,
+            allowed_space=FlowSpace.empty(),
+            reason=(
+                f"Indeterminate subnet NACL evaluation: NACL association(s) "
+                f"`{', '.join(snapshot.unresolved_nacl_associations[:3])}` could not be resolved."
+            ),
+        )
 
     src_ips = IPSet.from_cidr(src_sub.cidr_block)
     dst_ips = IPSet.from_cidr(dst_sub.cidr_block)
@@ -691,9 +922,10 @@ def _check_subnet_to_subnet(
                 allowed_space=FlowSpace.empty(),
                 reason=f"Indeterminate source subnet NACL `{src_nacl_addr}`: plan-time unknown NACL rules.",
             )
-        out_eff = _apply_stateless_nacl_bidirectional(
+        out_full, out_partial, _ = _apply_stateless_nacl_bidirectional(
             out_query, src_nacl.egress_allow, src_nacl.ingress_allow
         )
+        out_eff = out_full.union(out_partial)
         if out_eff.is_empty():
             return PathCheckResult(
                 status=ReachabilityStatus.UNREACHABLE,
@@ -701,6 +933,15 @@ def _check_subnet_to_subnet(
                 reason=f"Blocked by source subnet NACL `{src_nacl_addr}` (egress or return ingress).",
             )
     else:
+        if src_vpc not in snapshot.vpcs:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate source subnet NACL for `{_subnet_display_name(src_sub)}`: "
+                    f"no NACL modeled and parent VPC `{src_vpc}` is not defined in this plan."
+                ),
+            )
         out_eff = out_query
 
     # Check destination subnet NACL ingress (from src_ips) & return egress (to src_ips)
@@ -719,9 +960,10 @@ def _check_subnet_to_subnet(
                 allowed_space=FlowSpace.empty(),
                 reason=f"Indeterminate destination subnet NACL `{dst_nacl_addr}`: plan-time unknown NACL rules.",
             )
-        in_eff = _apply_stateless_nacl_bidirectional(
+        in_full, in_partial, _ = _apply_stateless_nacl_bidirectional(
             in_query, dst_nacl.ingress_allow, dst_nacl.egress_allow
         )
+        in_eff = in_full.union(in_partial)
         if in_eff.is_empty():
             return PathCheckResult(
                 status=ReachabilityStatus.UNREACHABLE,
@@ -729,11 +971,20 @@ def _check_subnet_to_subnet(
                 reason=f"Blocked by destination subnet NACL `{dst_nacl_addr}` (ingress or return egress).",
             )
     else:
+        if dst_vpc not in snapshot.vpcs:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Indeterminate destination subnet NACL for `{_subnet_display_name(dst_sub)}`: "
+                    f"no NACL modeled and parent VPC `{dst_vpc}` is not defined in this plan."
+                ),
+            )
         in_eff = in_query
 
     # Intersect surviving (protocol, port) sets across BOTH source egress and destination ingress
-    # AND require a common ephemeral return port (1024-65535) permitted by BOTH destination egress
-    # and source ingress for TCP/UDP flows.
+    # AND classify ephemeral return-port coverage (1024-65535): full -> REACHABLE,
+    # empty -> UNREACHABLE, strict subset -> UNKNOWN (partial return connectivity).
     ephemeral = PortSet.ephemeral_aws()
 
     def _return_ephemeral_ports(nacl_eff: EffectiveNACL | None, direction: str, peer_ips: IPSet, proto: str) -> PortSet:
@@ -756,7 +1007,8 @@ def _check_subnet_to_subnet(
             else rect.ports
         )
 
-    common_rects: list[FlowRect] = []
+    full_rects: list[FlowRect] = []
+    partial_return_notes: list[str] = []
     return_mismatch = False
     for rect in in_eff.rects:
         src_p = src_ports_by_proto.get(rect.protocol)
@@ -768,13 +1020,30 @@ def _check_subnet_to_subnet(
         if rect.protocol in ("tcp", "udp"):
             src_ret = _return_ephemeral_ports(src_nacl, "ingress", dst_ips, rect.protocol)
             dst_ret = _return_ephemeral_ports(dst_nacl, "egress", src_ips, rect.protocol)
-            if src_ret.intersect(dst_ret).is_empty():
+            common_ret = src_ret.intersect(dst_ret)
+            if common_ret.is_empty():
                 return_mismatch = True
                 continue
-        common_rects.append(FlowRect(rect.protocol, rect.ips, common_p))
+            if common_ret != ephemeral:
+                partial_return_notes.append(
+                    f"{rect.protocol}:{common_p.format()} only shares ephemeral return ports "
+                    f"{common_ret.format()} (subset of 1024-65535)"
+                )
+                continue
+        full_rects.append(FlowRect(rect.protocol, rect.ips, common_p))
 
-    allowed = FlowSpace(common_rects)
+    allowed = FlowSpace(full_rects)
     if allowed.is_empty():
+        if partial_return_notes:
+            return PathCheckResult(
+                status=ReachabilityStatus.UNKNOWN,
+                allowed_space=FlowSpace.empty(),
+                reason=(
+                    f"Partial ephemeral return-port coverage between `{_subnet_display_name(src_sub)}` and "
+                    f"`{_subnet_display_name(dst_sub)}`: {'; '.join(partial_return_notes[:3])}. "
+                    f"Cannot guarantee full reachability or full isolation."
+                ),
+            )
         if return_mismatch:
             return PathCheckResult(
                 status=ReachabilityStatus.UNREACHABLE,
@@ -875,8 +1144,14 @@ def _collect_edges(
     # 3. Subnet layer: Internet -> Subnet (Route Table IGW + Associated NACL)
     for sub in sorted(snapshot.subnets.values(), key=lambda s: s.address):
         sub_eval = _internet_to_subnet_flows(sub, snapshot, nacls)
-        if not sub_eval.is_unknown and not sub_eval.allowed_space.is_empty():
-            edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = sub_eval.allowed_space
+        if not sub_eval.is_unknown:
+            if not sub_eval.allowed_space.is_empty():
+                edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = sub_eval.allowed_space
+            if not sub_eval.partial_space.is_empty():
+                uncertain_edges[(INTERNET_LABEL, f"subnet::{sub.address}")] = (
+                    sub_eval.partial_space,
+                    sub_eval.partial_reason or "Partial ephemeral return coverage or unmodeled route target.",
+                )
 
     return edges, uncertain_edges
 
@@ -1156,6 +1431,16 @@ def check_path_reachability(
                     reason=(
                         f"Allowed from Internet to `{_subnet_display_name(dst_sub)}` on "
                         f"`{matched.format_summary()}` ({sub_eval.reason})"
+                    ),
+                )
+            partial_matched = query.intersect(sub_eval.partial_space)
+            if not partial_matched.is_empty():
+                return PathCheckResult(
+                    status=ReachabilityStatus.UNKNOWN,
+                    allowed_space=FlowSpace.empty(),
+                    reason=(
+                        f"Indeterminate Internet -> `{_subnet_display_name(dst_sub)}` on "
+                        f"`{partial_matched.format_summary()}`: {sub_eval.partial_reason}"
                     ),
                 )
             return PathCheckResult(

@@ -102,17 +102,30 @@ class PlanReachReport:
     findings: list[Finding] = field(default_factory=list)
     invariant_results: list[InvariantResult] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
+    fail_on_high: bool = False
 
     @property
     def failed_invariants(self) -> list[InvariantResult]:
         return [r for r in self.invariant_results if not r.passed]
 
     @property
-    def has_blocking_failures(self) -> bool:
+    def has_invariant_failures(self) -> bool:
         return any(
             (not r.passed) and (r.status == "unknown" or r.severity in (Severity.CRITICAL, Severity.HIGH))
             for r in self.invariant_results
         )
+
+    @property
+    def has_high_severity_issues(self) -> bool:
+        return any(
+            f.severity in (Severity.CRITICAL, Severity.HIGH) for f in self.findings
+        ) or any(
+            c.severity in (Severity.CRITICAL, Severity.HIGH) for c in self.connectivity_changes
+        )
+
+    @property
+    def has_blocking_failures(self) -> bool:
+        return self.has_invariant_failures or (self.fail_on_high and self.has_high_severity_issues)
 
     def sorted_findings(self) -> list[Finding]:
         return sorted(self.findings, key=lambda f: (SEVERITY_ORDER[f.severity], f.code, f.resource))
@@ -121,6 +134,7 @@ class PlanReachReport:
         return {
             "plan_files": self.plan_files,
             "elapsed_seconds": round(self.elapsed_seconds, 4),
+            "fail_on_high": self.fail_on_high,
             "has_blocking_failures": self.has_blocking_failures,
             "stats": self.stats,
             "invariant_results": [r.to_dict() for r in self.invariant_results],

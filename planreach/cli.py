@@ -13,7 +13,7 @@ from planreach.engine.nacl_conflicts import analyze_all_nacls
 from planreach.engine.reachability import check_path_reachability
 from planreach.formatters import render_json, render_markdown, render_terminal
 from planreach.mcp_server import run_stdio_server
-from planreach.models.report import ReachabilityStatus, Severity
+from planreach.models.report import ReachabilityStatus
 from planreach.parsers.terraform_aws import InvalidTerraformPlanError, load_terraform_plans
 
 
@@ -61,7 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_cmd.add_argument(
         "--fail-on-high",
         action="store_true",
-        help="Exit with code 1 if any CRITICAL or HIGH policy conflict/trap finding is detected.",
+        help="Exit with code 1 if any CRITICAL or HIGH policy finding or connectivity change is detected.",
     )
     diff_cmd.add_argument(
         "--no-cta",
@@ -144,7 +144,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "diff":
         try:
-            report = analyze_plan_files(plan_paths=args.plans, invariants_path=args.invariants)
+            report = analyze_plan_files(
+                plan_paths=args.plans,
+                invariants_path=args.invariants,
+                fail_on_high=args.fail_on_high,
+            )
         except (InvalidTerraformPlanError, FileNotFoundError, json.JSONDecodeError, ValueError) as exc:
             sys.stderr.write(f"PlanReach input error: {exc}\n")
             return 4
@@ -160,13 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(rendered)
 
-        if report.has_blocking_failures:
-            return 1
-        if args.fail_on_high and any(
-            f.severity in (Severity.CRITICAL, Severity.HIGH) for f in report.findings
-        ):
-            return 1
-        return 0
+        return 1 if report.has_blocking_failures else 0
 
     return 0
 

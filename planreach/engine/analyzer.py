@@ -18,6 +18,7 @@ def analyze_plan_dicts(
     plans: list[dict[str, Any]],
     plan_labels: list[str] | None = None,
     invariants: list[dict[str, Any]] | None = None,
+    fail_on_high: bool = False,
 ) -> PlanReachReport:
     """Run all PlanReach deterministic verification engines on parsed Terraform plan dicts."""
     t0 = time.perf_counter()
@@ -45,6 +46,7 @@ def analyze_plan_dicts(
         connectivity_changes=conn_changes,
         findings=all_findings,
         invariant_results=inv_results,
+        fail_on_high=fail_on_high,
         stats={
             "vpcs": len(parsed.after.vpcs),
             "subnets": len(parsed.after.subnets),
@@ -64,6 +66,7 @@ def analyze_plan_dicts(
 def analyze_plan_files(
     plan_paths: list[str | Path],
     invariants_path: str | Path | None = None,
+    fail_on_high: bool = False,
 ) -> PlanReachReport:
     """Load Terraform plan JSON file(s) and optional invariants YAML, then run full verification."""
     t0 = time.perf_counter()
@@ -92,6 +95,7 @@ def analyze_plan_files(
         connectivity_changes=conn_changes,
         findings=all_findings,
         invariant_results=inv_results,
+        fail_on_high=fail_on_high,
         stats={
             "vpcs": len(parsed.after.vpcs),
             "subnets": len(parsed.after.subnets),

@@ -137,6 +137,9 @@ class NetworkSnapshot:
     unresolved_sg_rules: list[tuple[str, str]] = field(default_factory=list)  # (rule_address, direction)
     unresolved_nacl_rules: list[str] = field(default_factory=list)  # rule_address
     unresolved_routes: list[str] = field(default_factory=list)  # route_address
+    unresolved_rt_associations: list[str] = field(default_factory=list)  # association_address
+    unresolved_nacl_associations: list[str] = field(default_factory=list)  # association_address
+    unsupported_network_resources: list[tuple[str, str]] = field(default_factory=list)  # (address, rtype)
 
     # Reverse lookup maps (AWS cloud ID -> canonical Terraform address)
     id_to_address: dict[str, str] = field(default_factory=dict)

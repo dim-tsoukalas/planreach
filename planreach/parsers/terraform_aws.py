@@ -53,6 +53,75 @@ SUPPORTED_RESOURCE_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# AWS networking/policy resources intentionally outside v0.1 scope; surfaced explicitly rather than ignored
+UNSUPPORTED_NETWORK_RESOURCE_TYPES: frozenset[str] = frozenset(
+    {
+        "aws_default_route_table",
+        "aws_default_security_group",
+        "aws_ec2_transit_gateway",
+        "aws_ec2_transit_gateway_route",
+        "aws_ec2_transit_gateway_route_table",
+        "aws_ec2_transit_gateway_vpc_attachment",
+        "aws_networkfirewall_firewall",
+        "aws_networkfirewall_firewall_policy",
+        "aws_networkfirewall_rule_group",
+        "aws_ec2_managed_prefix_list",
+        "aws_egress_only_internet_gateway",
+        "aws_vpc_endpoint",
+        "aws_vpn_gateway",
+        "aws_customer_gateway",
+        "aws_dx_gateway",
+        "aws_vpc_peering_connection_accepter",
+    }
+)
+
+
+def _classify_route_target(
+    values: dict[str, Any],
+    res_address: str,
+    config_refs: dict[str, dict[str, str]],
+    *,
+    inline: bool,
+) -> tuple[str, str]:
+    """Classify an AWS route target into `(target_type, target_ref)`."""
+
+    def _get(field: str) -> str | None:
+        if inline:
+            val = values.get(field)
+            return str(val).strip() if isinstance(val, str) and val.strip() else None
+        return _resolve_field_ref(values, field, res_address, config_refs)
+
+    gw = _get("gateway_id")
+    if gw:
+        if gw.lower() == "local":
+            return "local", "local"
+        if gw.startswith("vgw-") or "aws_vpn_gateway." in gw:
+            return "vpn_gateway", gw
+        return "igw", gw
+    nat = _get("nat_gateway_id")
+    if nat:
+        return "nat", nat
+    pcx = _get("vpc_peering_connection_id")
+    if pcx:
+        return "peering", pcx
+    tgw = _get("transit_gateway_id")
+    if tgw:
+        return "transit_gateway", tgw
+    vpce = _get("vpc_endpoint_id")
+    if vpce:
+        return "vpc_endpoint", vpce
+    eni = _get("network_interface_id")
+    if eni:
+        return "eni", eni
+    eigw = _get("egress_only_gateway_id")
+    if eigw:
+        return "egress_only_igw", eigw
+    for extra_field in ("carrier_gateway_id", "local_gateway_id", "core_network_arn", "instance_id"):
+        val = _get(extra_field)
+        if val:
+            return "unsupported_target", val
+    return "other", "unknown"
+
 
 class InvalidTerraformPlanError(ValueError):
     """Raised when an input JSON file is empty or does not match Terraform/OpenTofu plan JSON structure."""
@@ -177,9 +246,14 @@ def _build_snapshot_from_resources(
     # Pass 1: Primary entities (VPCs, Subnets, SGs, NACLs, Route Tables, Gateways, Peerings)
     for res in resources:
         rtype = res.get("type", "")
+        addr = res.get("address", "")
+        if rtype in UNSUPPORTED_NETWORK_RESOURCE_TYPES:
+            entry = (addr, rtype)
+            if entry not in snapshot.unsupported_network_resources:
+                snapshot.unsupported_network_resources.append(entry)
+            continue
         if rtype not in SUPPORTED_RESOURCE_TYPES:
             continue
-        addr = res.get("address", "")
         values = res.get("values") or {}
         if not isinstance(values, dict):
             continue
@@ -255,14 +329,7 @@ def _build_snapshot_from_resources(
                 dest = r.get("cidr_block") or r.get("ipv6_cidr_block")
                 if not dest:
                     continue
-                if r.get("gateway_id"):
-                    ttype, tref = "igw", str(r["gateway_id"])
-                elif r.get("nat_gateway_id"):
-                    ttype, tref = "nat", str(r["nat_gateway_id"])
-                elif r.get("vpc_peering_connection_id"):
-                    ttype, tref = "peering", str(r["vpc_peering_connection_id"])
-                else:
-                    ttype, tref = "other", "unknown"
+                ttype, tref = _classify_route_target(r, addr, config_refs, inline=True)
                 routes.append(
                     Route(
                         destination_cidr=str(dest),
@@ -554,26 +621,19 @@ def _build_snapshot_from_resources(
             if resolved_nacl and resolved_nacl in snapshot.nacls and resolved_sub:
                 if resolved_sub not in snapshot.nacls[resolved_nacl].subnet_refs:
                     snapshot.nacls[resolved_nacl].subnet_refs.append(resolved_sub)
+            else:
+                if addr not in snapshot.unresolved_nacl_associations:
+                    snapshot.unresolved_nacl_associations.append(addr)
 
         elif rtype == "aws_route":
             raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
             resolved_rt = snapshot.resolve_ref(raw_rt)
             dest = values.get("destination_cidr_block") or values.get("destination_ipv6_cidr_block")
-            if not raw_rt:
+            if not raw_rt or resolved_rt not in snapshot.route_tables:
                 if addr not in snapshot.unresolved_routes:
                     snapshot.unresolved_routes.append(addr)
-            elif resolved_rt and resolved_rt in snapshot.route_tables and dest:
-                igw = _resolve_field_ref(values, "gateway_id", addr, config_refs)
-                nat = _resolve_field_ref(values, "nat_gateway_id", addr, config_refs)
-                pcx = _resolve_field_ref(values, "vpc_peering_connection_id", addr, config_refs)
-                if igw:
-                    ttype, tref = "igw", igw
-                elif nat:
-                    ttype, tref = "nat", nat
-                elif pcx:
-                    ttype, tref = "peering", pcx
-                else:
-                    ttype, tref = "other", "unknown"
+            elif dest:
+                ttype, tref = _classify_route_target(values, addr, config_refs, inline=False)
                 snapshot.route_tables[resolved_rt].routes.append(
                     Route(
                         destination_cidr=str(dest),
@@ -591,12 +651,20 @@ def _build_snapshot_from_resources(
             if resolved_rt and resolved_rt in snapshot.route_tables and resolved_sub:
                 if resolved_sub not in snapshot.route_tables[resolved_rt].associated_subnets:
                     snapshot.route_tables[resolved_rt].associated_subnets.append(resolved_sub)
+            else:
+                # Ignore gateway route table associations (gateway_id instead of subnet_id) unless route_table_id is missing
+                if not values.get("gateway_id") or not raw_rt or resolved_rt not in snapshot.route_tables:
+                    if addr not in snapshot.unresolved_rt_associations:
+                        snapshot.unresolved_rt_associations.append(addr)
 
         elif rtype == "aws_main_route_table_association":
             raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
             resolved_rt = snapshot.resolve_ref(raw_rt)
             if resolved_rt and resolved_rt in snapshot.route_tables:
                 snapshot.route_tables[resolved_rt].is_main = True
+            else:
+                if addr not in snapshot.unresolved_rt_associations:
+                    snapshot.unresolved_rt_associations.append(addr)
 
     # Normalize NACL subnet_refs and RouteTable associated_subnets to canonical addresses
     for nacl in snapshot.nacls.values():
@@ -904,6 +972,30 @@ def _apply_after_unknown(
                 else:
                     if addr not in snapshot.unresolved_routes:
                         snapshot.unresolved_routes.append(addr)
+
+            elif rtype == "aws_network_acl_association":
+                if any(k in au and _has_unknown_value(au[k]) for k in ("network_acl_id", "subnet_id")):
+                    raw_nacl = _resolve_field_ref(values, "network_acl_id", addr, config_refs)
+                    raw_sub = _resolve_field_ref(values, "subnet_id", addr, config_refs)
+                    resolved_nacl = snapshot.resolve_ref(raw_nacl)
+                    resolved_sub = snapshot.resolve_ref(raw_sub)
+                    if not (resolved_nacl and resolved_nacl in snapshot.nacls and resolved_sub):
+                        if addr not in snapshot.unresolved_nacl_associations:
+                            snapshot.unresolved_nacl_associations.append(addr)
+
+            elif rtype in ("aws_route_table_association", "aws_main_route_table_association"):
+                assoc_keys = ("route_table_id", "subnet_id") if rtype == "aws_route_table_association" else ("route_table_id", "vpc_id")
+                if any(k in au and _has_unknown_value(au[k]) for k in assoc_keys):
+                    raw_rt = _resolve_field_ref(values, "route_table_id", addr, config_refs)
+                    resolved_rt = snapshot.resolve_ref(raw_rt)
+                    if rtype == "aws_route_table_association":
+                        raw_sub = _resolve_field_ref(values, "subnet_id", addr, config_refs)
+                        resolved_sub = snapshot.resolve_ref(raw_sub)
+                        ok = bool(resolved_rt and resolved_rt in snapshot.route_tables and resolved_sub)
+                    else:
+                        ok = bool(resolved_rt and resolved_rt in snapshot.route_tables)
+                    if not ok and addr not in snapshot.unresolved_rt_associations:
+                        snapshot.unresolved_rt_associations.append(addr)
 
 
 _TERRAFORM_PLAN_SECTIONS: frozenset[str] = frozenset(

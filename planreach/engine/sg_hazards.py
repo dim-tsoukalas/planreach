@@ -209,5 +209,50 @@ def analyze_sg_hazards(before: NetworkSnapshot, after: NetworkSnapshot) -> list[
                 remediation="Reference the target Route Table directly or ensure its ID is statically resolvable in the plan.",
             )
         )
+    for assoc_addr in sorted(after.unresolved_rt_associations):
+        findings.append(
+            Finding(
+                code="TERRAFORM_UNRESOLVED_RULE_TARGET",
+                severity=Severity.HIGH,
+                title=f"Unresolved Route Table association on {assoc_addr}",
+                detail=(
+                    f"Route table association `{assoc_addr}` could not be resolved to a modeled "
+                    f"Route Table and Subnet at plan time. Subnet routing checks fail closed as UNKNOWN."
+                ),
+                resource=assoc_addr,
+                remediation="Ensure both the Route Table and Subnet are modeled in the provided plan file(s) and statically resolvable.",
+            )
+        )
+    for assoc_addr in sorted(after.unresolved_nacl_associations):
+        findings.append(
+            Finding(
+                code="TERRAFORM_UNRESOLVED_RULE_TARGET",
+                severity=Severity.HIGH,
+                title=f"Unresolved Network ACL association on {assoc_addr}",
+                detail=(
+                    f"Network ACL association `{assoc_addr}` could not be resolved to a modeled "
+                    f"Network ACL and Subnet at plan time. Subnet NACL checks fail closed as UNKNOWN."
+                ),
+                resource=assoc_addr,
+                remediation="Ensure both the Network ACL and Subnet are modeled in the provided plan file(s) and statically resolvable.",
+            )
+        )
+
+    # 6. Surface unsupported AWS networking/policy resources explicitly instead of silently ignoring them
+    for res_addr, rtype in sorted(after.unsupported_network_resources):
+        findings.append(
+            Finding(
+                code="UNSUPPORTED_NETWORK_RESOURCE",
+                severity=Severity.MEDIUM,
+                title=f"Unsupported AWS networking resource `{rtype}` ({res_addr})",
+                detail=(
+                    f"Plan contains `{res_addr}` (`{rtype}`), which is not yet modeled by PlanReach. "
+                    f"Checks routed through or governed by this resource fail closed as UNKNOWN where applicable."
+                ),
+                resource=res_addr,
+                remediation="Review traffic paths affected by this resource manually or track support on GitHub Issues.",
+                metadata={"resource_type": rtype},
+            )
+        )
 
     return findings

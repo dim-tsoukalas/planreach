@@ -30,9 +30,9 @@ def render_terminal(report: PlanReachReport) -> str:
     }
 
     status_txt = (
-        "[bold red]FAIL — Blocking Invariant Violations[/bold red]"
+        "[bold red]FAIL — Blocking Verification Failures[/bold red]"
         if report.has_blocking_failures
-        else "[bold green]PASS — No Blocking Invariant Violations[/bold green]"
+        else "[bold green]PASS — No Blocking Failures[/bold green]"
     )
     header = (
         f"{status_txt}\n"

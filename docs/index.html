@@ -184,12 +184,12 @@
 <body>
   <header>
     <div class="container nav">
-      <a class="brand" href="#">PlanReach <span class="badge">v0.1 Apache 2.0</span></a>
+      <a class="brand" href="#">PlanReach <span class="badge">v0.1.3 Apache 2.0</span></a>
       <div class="nav-links">
         <a href="#how">How it works</a>
-        <a href="#pricing">Pricing</a>
+        <a href="#scope">Scope</a>
         <a href="https://github.com/dim-tsoukalas/planreach" target="_blank" rel="noopener">GitHub</a>
-        <a class="btn" href="#waitlist">Join Team Beta</a>
+        <a class="btn" href="#feedback">Request a Provider</a>
       </div>
     </div>
   </header>
@@ -203,7 +203,7 @@
       </p>
       <div class="hero-actions">
         <a class="btn" href="https://github.com/dim-tsoukalas/planreach" target="_blank" rel="noopener">View Open-Source CLI on GitHub</a>
-        <a class="btn btn-outline" href="#waitlist">Team &amp; Compliance Cloud (€149/mo)</a>
+        <a class="btn btn-outline" href="#feedback">Share Your Stack / Roadmap Feedback</a>
       </div>
       <div class="install-cmd">pip install planreach &amp;&amp; planreach diff plan.json --invariants planreach.yaml</div>
 
@@ -264,55 +264,53 @@
       </div>
     </section>
 
-    <section id="pricing" class="pricing">
+    <section id="scope" class="pricing">
       <div class="section-title">
-        <h2>Simple Open-Core Pricing</h2>
-        <p>Free Apache 2.0 CLI &amp; GitHub Action forever. Pay only for multi-repo governance &amp; compliance reporting.</p>
+        <h2>100% Open Source (Apache 2.0) — Honest Scope</h2>
+        <p>Built in the open. Focused on AWS correctness first before adding more providers.</p>
       </div>
       <div class="pricing-grid">
-        <div class="plan">
-          <div>
-            <span class="badge">Open Source</span>
-            <h3 style="margin-top:10px;">PlanReach Core</h3>
-            <div class="price">€0 <span>/ forever</span></div>
-            <ul>
-              <li>Offline CLI, GitHub Action &amp; MCP Server</li>
-              <li>AWS SG, NACL &amp; VPC reachability diffing</li>
-              <li>Shadowed rule &amp; stateless return-port detection</li>
-              <li>Repo-level <code>planreach.yaml</code> invariants</li>
-              <li>Multi-plan cross-state merging</li>
-            </ul>
-          </div>
-          <a class="btn btn-outline" style="text-align:center;" href="https://github.com/dim-tsoukalas/planreach" target="_blank" rel="noopener">Install Open Source</a>
-        </div>
-
         <div class="plan featured">
           <div>
-            <span class="badge">Early Access · 50% Off Founding Teams</span>
-            <h3 style="margin-top:10px;">Team &amp; Compliance Cloud</h3>
-            <div class="price">€149 <span>/ month per org</span></div>
+            <span class="badge">Available Today (v0.1.3)</span>
+            <h3 style="margin-top:10px;">What PlanReach Verifies</h3>
             <ul>
-              <li>Everything in PlanReach Core</li>
-              <li>Org-wide segmentation invariants across all repos</li>
-              <li>One-click SOC 2, ISO 27001 &amp; PCI-DSS PR audit exports</li>
-              <li>Slack/Teams alerts on newly exposed paths</li>
-              <li>Priority Azure, GCP, Palo Alto &amp; Fortinet Terraform support</li>
+              <li>Offline CLI, GitHub Action &amp; stdio MCP Server</li>
+              <li>Dual-stack IPv4/IPv6 &amp; split CIDR (<code>0.0.0.0/1 + 128.0.0.0/1</code>) SG diffing</li>
+              <li>Interval-based Subnet Route Tables (IGW/NAT/peering) &amp; NACL enforcement</li>
+              <li>Shadowed NACL rules, stateless return-port traps &amp; SG wipe hazards</li>
+              <li>Fail-closed <code>UNKNOWN</code> propagation (missing refs &amp; <code>after_unknown</code>)</li>
+              <li>Order-independent multi-state plan merging</li>
             </ul>
           </div>
-          <a class="btn" style="text-align:center;" href="#waitlist">Request Founding Team Access</a>
+          <a class="btn" style="text-align:center;" href="https://github.com/dim-tsoukalas/planreach" target="_blank" rel="noopener">Install Open Source</a>
+        </div>
+
+        <div class="plan">
+          <div>
+            <span class="badge">Explicit Boundaries &amp; Next Up</span>
+            <h3 style="margin-top:10px;">Not Modeled Yet</h3>
+            <ul>
+              <li>Workload-to-subnet SG bindings (<code>aws_instance</code>, <code>aws_lb</code>, <code>aws_db_instance</code>)</li>
+              <li>AWS Transit Gateway &amp; AWS Network Firewall</li>
+              <li>Live AWS console drift (100% offline plan analysis)</li>
+              <li>Azure, GCP, Palo Alto &amp; Fortinet Terraform providers</li>
+              <li>Multi-repo org policies &amp; compliance audit exports (if teams ask for it)</li>
+            </ul>
+          </div>
+          <a class="btn btn-outline" style="text-align:center;" href="#feedback">Vote on Next Provider</a>
         </div>
       </div>
     </section>
 
-    <section id="waitlist" class="waitlist">
-      <h2>Join Founding Team Early Access</h2>
+    <section id="feedback" class="waitlist">
+      <h2>Help Shape the Roadmap</h2>
       <p>
-        We are onboarding our first 10 engineering teams (50% off for life: <strong>€75/mo</strong>).
-        Tell us your stack so we prioritize the exact providers and audit exports you need.
+        Running Terraform networking in production? Tell us which provider, multi-state setup, or compliance check would make PlanReach genuinely useful on your repos.
       </p>
       <form id="waitlist-form" action="https://formspree.io/f/xpproggy" method="POST">
-        <label for="email">Work Email</label>
-        <input id="email" name="email" type="email" required placeholder="alex@company.com" />
+        <label for="email">Email (optional — only if you want release updates)</label>
+        <input id="email" name="email" type="email" placeholder="alex@company.com" />
 
         <label for="stack">Primary Infrastructure / Firewall Stack</label>
         <select id="stack" name="stack">
@@ -322,13 +320,13 @@
           <option value="k8s-cilium">Kubernetes NetworkPolicies / Cilium + Terraform</option>
         </select>
 
-        <label for="pain">Biggest pain today (optional — 1 sentence)</label>
-        <textarea id="pain" name="pain" rows="2" placeholder="e.g., Reviewing AI-generated SG changes, SOC 2 network segmentation evidence, multi-state Terraform..."></textarea>
+        <label for="pain">What breaks or slows down your network PR reviews today?</label>
+        <textarea id="pain" name="pain" rows="2" placeholder="e.g., Terragrunt multi-state, Transit Gateways, reviewing AI-generated SG changes, audit evidence..."></textarea>
 
-        <button class="btn" type="submit" style="margin-top:16px; width:100%;">Request Early Access (€149/mo Team Tier)</button>
-        <p class="note">No spam, no cold sales calls. Async email updates only.</p>
+        <button class="btn" type="submit" style="margin-top:16px; width:100%;">Send Roadmap Feedback</button>
+        <p class="note">No spam, no sales pitches. Open-source updates only—or open a public issue on GitHub.</p>
         <div id="success-msg" class="success-msg">
-          Thanks! You're on the Founding Team list. We'll reach out asynchronously when Team Cloud opens.
+          Thanks! Feedback received.
         </div>
       </form>
     </section>
@@ -354,7 +352,7 @@
         if (resp.ok) {
           form.reset();
           msg.style.display = "block";
-          msg.textContent = "Thanks! You're on the Founding Team list. We'll reach out asynchronously when Team Cloud opens.";
+          msg.textContent = "Thanks! Roadmap feedback received.";
         } else {
           msg.style.display = "block";
           msg.textContent = "Something went wrong submitting the form. Please try again or open a GitHub issue.";

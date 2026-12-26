@@ -163,17 +163,17 @@ PlanReach is intentionally explicit about what is mathematically verified today 
 
 ---
 
-## PlanReach Team & Compliance Cloud (Early Access — €149/mo)
+## Roadmap & Feedback
 
-The core CLI, GitHub Action, and MCP server are **free and open-source (Apache 2.0)**.
+PlanReach is **100% open-source (Apache 2.0)** and currently focused on getting AWS Terraform networking verification right before expanding.
 
-Need organization-wide governance across repos? **PlanReach Team Cloud (€149/mo)** adds:
-- Centralized segmentation invariants enforced across all GitHub/GitLab repositories
-- One-click **SOC 2, ISO 27001 & PCI-DSS** PR network-change verification audit exports
-- Cross-state drift & Slack/Teams alerts for newly exposed paths
-- Priority support for **GCP, Azure, Palo Alto, Fortinet & Kubernetes NetworkPolicies**
+Planned next milestones (prioritized by real user issues):
+- Real Terraform-generated multi-module & Terragrunt plan fixtures
+- Workload-to-subnet SG bindings (`aws_instance`, `aws_lb`, `aws_db_instance`)
+- Transit Gateway & AWS Network Firewall support
+- Additional providers based on demand (GCP, Azure, Palo Alto, Fortinet, Kubernetes NetworkPolicies)
 
-**Interested?** [Join Founding Team Early Access (€149/mo — 50% off for founding teams)](https://dim-tsoukalas.github.io/planreach/#waitlist) or open an issue on [GitHub](https://github.com/dim-tsoukalas/planreach/issues).
+**Using PlanReach on a real repo or hit an edge case?** [Open a GitHub issue](https://github.com/dim-tsoukalas/planreach/issues) or [share your stack / feature request](https://dim-tsoukalas.github.io/planreach/#feedback).
 
 ---
 

@@ -106,15 +106,11 @@ def render_markdown(report: PlanReachReport, include_cta: bool = True) -> str:
         lines.append("")
 
     lines.append("---")
+    _ = include_cta
     footer = (
         f"*Verified offline in {report.elapsed_seconds:.3f}s with zero AWS credentials via "
         f"[PlanReach](https://github.com/dim-tsoukalas/planreach) "
         f"(modeled {report.stats.get('security_groups', 0)} SGs, {report.stats.get('nacls', 0)} NACLs)*"
     )
-    if include_cta:
-        footer += (
-            " · *Need multi-repo invariants, Slack alerts & SOC 2 / PCI-DSS PR audit logs? "
-            "[Join Team Cloud Early Access (€149/mo)](https://dim-tsoukalas.github.io/planreach/#waitlist)*"
-        )
     lines.append(footer)
     return "\n".join(lines) + "\n"
